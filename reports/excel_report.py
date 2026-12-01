@@ -3,6 +3,7 @@ import math
 
 import openpyxl
 from openpyxl import load_workbook
+from openpyxl.workbook.properties import CalcProperties
 
 
 MAX_LEGS = 4
@@ -250,7 +251,7 @@ def populate_input_sheet(ws, spot_price, legs, sector="", strategy_name=""):
     leg_columns = ["B", "E", "H", "K"]
 
     for col in leg_columns:
-        for row in range(13, 24):
+        for row in range(13, 25):
             ws[f"{col}{row}"] = None
 
     for i, leg in enumerate(legs[:MAX_LEGS]):
@@ -268,6 +269,12 @@ def populate_input_sheet(ws, spot_price, legs, sector="", strategy_name=""):
         ws[f"{col}21"] = _smart_round(leg.get("r"))
         ws[f"{col}22"] = _smart_round(leg.get("rf"))
         ws[f"{col}23"] = _smart_round(leg.get("quantity"))
+
+        # Seed an editable payoff premium using the same fallback as _leg_pnl.
+        premium = _safe_float(leg.get("actual_price"))
+        if premium <= 1e-8:
+            premium = _safe_float(leg.get("price"))
+        ws[f"{col}24"] = premium
 
 
 def _clear_output_leg_columns(ws):
@@ -320,7 +327,7 @@ def populate_output_sheet(ws, strategy_result):
         raw_total = totals.get(metric, 0.0)
         ws.cell(row=row, column=2).value = _smart_round(_scale_greek(metric, raw_total))
 
-    # Populate individual leg columns (Columns C:F) with scaled leg greeks
+    # Populate individual leg columns (Columns C:F) with signed, quantity-adjusted leg greeks
     for i, leg in enumerate(legs[:MAX_LEGS], start=3):
         short_name = _leg_short_name(leg)
 
@@ -328,20 +335,37 @@ def populate_output_sheet(ws, strategy_result):
         ws.cell(row=7, column=i).value = short_name
 
         sign = _position_sign(leg.get("position"))
+        qty = _safe_float(leg.get("quantity"), 1.0)
 
         for metric, row in greek_rows.items():
             raw_value = _safe_float(leg.get(metric))
             scaled_value = _scale_greek(metric, raw_value)
-            ws.cell(row=row, column=i).value = _smart_round(sign * scaled_value)
+            ws.cell(row=row, column=i).value = _smart_round(sign * qty * scaled_value)
 
 
     # --------------------------------------------------------------
     # PRICING
     # --------------------------------------------------------------
+    garch_total = strategy_result.get("garch_volatility")
+    if garch_total is None:
+        garch_total = totals.get("garch_volatility")
+    if garch_total is None and legs:
+        garch_vols = [
+            _safe_float(leg.get("garch_volatility"))
+            for leg in legs
+            if leg.get("garch_volatility") is not None
+        ]
+        if garch_vols:
+            garch_total = sum(garch_vols) / len(garch_vols)
+
     ws["B16"] = "Total"
     ws["B18"] = _smart_round(totals.get("price", 0.0))
-    ws["B19"] = _smart_round(totals.get("mc_price", 0.0))
-    ws["B20"] = _smart_round(strategy_result.get("garch_volatility"))
+    ws["B19"] = (
+        None
+        if totals.get("mc_price") is None
+        else _smart_round(totals.get("mc_price"))
+    )
+    ws["B20"] = _smart_round(garch_total)
     
     # Calculate total actual/Bloomberg price across legs (position & quantity adjusted)
     total_actual_price = 0.0
@@ -363,9 +387,13 @@ def populate_output_sheet(ws, strategy_result):
         # Model name remains in the model row.
         ws.cell(row=17, column=i).value = _model_name(leg)
 
-        # Individual prices stay raw/per-unit.
+        # Individual prices stay raw/per-unit (leave MC blank if run without historical data).
         ws.cell(row=18, column=i).value = _smart_round(_safe_float(leg.get("price")))
-        ws.cell(row=19, column=i).value = _smart_round(_safe_float(leg.get("mc_price")))
+        ws.cell(row=19, column=i).value = (
+            None
+            if leg.get("mc_price") is None
+            else _smart_round(_safe_float(leg.get("mc_price")))
+        )
 
         ws.cell(row=20, column=i).value = _smart_round(
             leg.get("garch_volatility", strategy_result.get("garch_volatility"))
@@ -405,44 +433,59 @@ def populate_output_sheet(ws, strategy_result):
 
     for i, leg in enumerate(legs[:MAX_LEGS], start=2):
         ws.cell(row=29, column=i).value = _leg_full_name(leg)
-        ws.cell(row=30, column=i).value = _smart_round(_safe_float(leg.get("mc_price")))
+        ws.cell(row=30, column=i).value = (
+            None
+            if leg.get("mc_price") is None
+            else _smart_round(_safe_float(leg.get("mc_price")))
+        )
 
 
 def populate_payoff_data(ws, spot_price, legs):
     """
-    Populate the payoff data table only.
+    Populate a formula-driven payoff table linked to editable workbook inputs.
 
     O = underlying-price grid
     P:S = individual option P&Ls
     T = total strategy P&L
 
-    No Excel chart is created, deleted, reformatted, or otherwise touched.
+    K7/K8 control the grid start and increment. Input rows 14–16 and 23–24
+    control each leg's strike, type, position, quantity, and per-unit premium.
+    The template owns the chart and its formatting.
     """
-    chart_start, chart_step, rows = generate_payoff_data(spot_price, legs)
+    chart_start, chart_step = calculate_chart_range(spot_price, legs)
+    ws["K7"] = chart_start
+    ws["K8"] = chart_step
 
-    # Clear the data area first.
-    for row in range(PAYOFF_START_ROW, PAYOFF_END_ROW + 1):
-        for col in range(15, 21):  # O:T
-            ws.cell(row=row, column=col).value = None
+    input_columns = ["B", "E", "H", "K"]
+    for col_idx, input_col in enumerate(input_columns, start=16):
+        strike = f"Input!${input_col}$14"
+        option_type = f"Input!${input_col}$15"
+        position = f"Input!${input_col}$16"
+        quantity = f"Input!${input_col}$23"
+        premium = f"Input!${input_col}$24"
 
-    # Headers are useful for the payoff data itself, but the chart is
-    # deliberately left to the template/editor.
-    for i, leg in enumerate(legs[:MAX_LEGS], start=16):  # P:S
-        ws.cell(row=1, column=i).value = _leg_short_name(leg)
+        ws.cell(row=1, column=col_idx).value = (
+            f'=IF({strike}="","",{strike}&" "&'
+            f'IF(LOWER({position})="long","L","S")&'
+            f'IF(LOWER({option_type})="call","C","P"))'
+        )
 
-    for col in range(16 + len(legs), 20):
-        ws.cell(row=1, column=col).value = None
+        for row in range(PAYOFF_START_ROW, PAYOFF_END_ROW + 1):
+            ws.cell(row=row, column=col_idx).value = (
+                f'=IF(OR({strike}="",{quantity}=""),0,'
+                f'IF(LOWER({position})="long",1,-1)*{quantity}*'
+                f'(MAX(IF(LOWER({option_type})="call",'
+                f'$O{row}-{strike},{strike}-$O{row}),0)-{premium}))'
+            )
 
     ws["O1"] = "Underlying Price"
     ws["T1"] = "All"
 
-    for row_idx, row_data in enumerate(rows, start=PAYOFF_START_ROW):
-        ws.cell(row=row_idx, column=15).value = _smart_round(row_data["underlying"])
-
-        for leg_idx, value in enumerate(row_data["legs"], start=16):
-            ws.cell(row=row_idx, column=leg_idx).value = _smart_round(value)
-
-        ws.cell(row=row_idx, column=20).value = _smart_round(row_data["total"])
+    for row in range(PAYOFF_START_ROW, PAYOFF_END_ROW + 1):
+        ws.cell(row=row, column=15).value = (
+            f"=$K$7+{row - PAYOFF_START_ROW}*$K$8"
+        )
+        ws.cell(row=row, column=20).value = f"=SUM(P{row}:S{row})"
 
     return chart_start, chart_step
 
@@ -498,16 +541,16 @@ def create_excel_report(
         strategy_result=strategy_result,
     )
 
-    chart_start, chart_step = populate_payoff_data(
+    populate_payoff_data(
         output_ws,
         spot_price=spot_price,
         legs=legs,
     )
 
-    # Store the calculated chart start/step in the template's existing
-    # chart-control cells. (Shifted one cell right: J->K).
-    output_ws["K7"] = _smart_round(chart_start)
-    output_ws["K8"] = _smart_round(chart_step)
+    # Recalculate formulas and the linked chart when opened or edited in Excel.
+    wb.calculation = CalcProperties(
+        calcMode="auto", fullCalcOnLoad=True, forceFullCalc=True, calcOnSave=True
+    )
 
     wb.save(output_path)
 

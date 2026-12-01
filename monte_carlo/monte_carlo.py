@@ -44,6 +44,15 @@ def load_price_data(data):
         errors="coerce"
     )
 
+    if df["Last Price"].dtype == object or pd.api.types.is_string_dtype(df["Last Price"]):
+        df["Last Price"] = (
+            df["Last Price"]
+            .astype(str)
+            .str.replace(",", "", regex=False)
+            .str.replace("$", "", regex=False)
+            .str.strip()
+        )
+
     df["Last Price"] = pd.to_numeric(
         df["Last Price"],
         errors="coerce"
@@ -354,23 +363,17 @@ def simulate_paths(
     # require no scaling.
 
     # --------------------------------------------------------
-    # Initial conditional variance
+    # Initial conditional variance (1-step-ahead forecast)
     # --------------------------------------------------------
 
-    # conditional_volatility is in percentage units.
-    #
-    # Convert:
-    #
-    #     percentage volatility -> decimal volatility
-    #
-    initial_volatility = (
-        float(
-            garch_result.conditional_volatility.iloc[-1]
-        ) / 100.0
-    )
-
+    # Forecast variance from arch is in percentage-squared units.
+    # Using the 1-step-ahead forecast (t -> t+1) ensures the first
+    # simulated trading day incorporates the most recent return shock.
+    forecast_1d = garch_result.forecast(horizon=1)
     initial_variance = (
-        initial_volatility ** 2
+        float(
+            forecast_1d.variance.iloc[-1, 0]
+        ) / 10000.0
     )
 
     if initial_variance <= 0:
@@ -382,14 +385,17 @@ def simulate_paths(
     # Simulation setup
     # --------------------------------------------------------
 
-    # Number of trading days until expiration.
+    # Number of trading days until expiration (consistent with forecast horizon).
     n_steps = max(
         1,
-        int(np.ceil(T * trading_days))
+        int(round(T * trading_days))
     )
 
-    # Each simulation step represents one trading day.
+    # Each simulation step represents dt years (~1 trading day).
+    # step_scale adjusts daily GARCH variance when T * trading_days is non-integer
+    # so total integrated variance matches T exactly without discretization bias.
     dt = T / n_steps
+    step_scale = dt * trading_days
 
     rng = np.random.default_rng(
         seed
@@ -398,7 +404,6 @@ def simulate_paths(
     # Generate all shocks once instead of allocating inside the loop.
     z_half_matrix = rng.standard_normal((n_steps, n_paths))
 
-    # --- ADD THESE MISSING LINES ---
     total_paths = 2 * n_paths
 
     prices = np.full(
@@ -423,10 +428,18 @@ def simulate_paths(
             ]
         )
 
-        # Current DAILY conditional volatility.
+        # Current DAILY conditional volatility (for the daily GARCH recursion)
+        # and step-scaled variance/volatility (for exact time-to-maturity T).
         volatility = np.sqrt(
             np.maximum(
                 variances,
+                1e-16
+            )
+        )
+        step_variance = variances * step_scale
+        step_volatility = np.sqrt(
+            np.maximum(
+                step_variance,
                 1e-16
             )
         )
@@ -435,21 +448,16 @@ def simulate_paths(
         # Risk-neutral price evolution
         # ----------------------------------------------------
         #
-        # Since variances and volatility are DAILY quantities:
-        #
-        #     log(S[t+1]/S[t])
-        #
-        #       = (r-q)dt
-        #         - 0.5*sigma_t^2
-        #         + sigma_t*Z
-        #
-        # Only the annualized rate term receives dt.
+        # Step variance is sigma_daily^2 * (dt * trading_days),
+        # which equals sigma_daily^2 when T * trading_days is an
+        # integer and preserves E_Q[S_T] = S_0 * exp((r - q) * T)
+        # and exact integrated variance across arbitrary calendar T.
         # ----------------------------------------------------
 
         prices *= np.exp(
             (r - q) * dt
-            - 0.5 * variances
-            + volatility * z
+            - 0.5 * step_variance
+            + step_volatility * z
         )
 
         # ----------------------------------------------------

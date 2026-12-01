@@ -180,10 +180,10 @@
             Because GARCH means our volatility is changing every single day, we can no longer use a simple formula like BSM. Instead, we have to simulate the path of the underlying using computers.
         </p>
         <p class="amg-body">
-            The engine runs a <strong>Monte Carlo simulation</strong>. It generates 10,000 distinct, random future paths for the asset's price between today and expiration. At every single daily step, it uses the estimated GARCH volatility to determine how volatile the stock will likely be on the next day.
+            The engine runs a <strong>Monte Carlo simulation</strong> with antithetic variates, generating 10,000 paired random shock sequences (20,000 total simulated price paths) between today and expiration. At every daily step, it updates conditional variance via the fitted GARCH(1,1) process to capture how volatility evolves from one trading day to the next.
         </p>
         <p class="amg-body" style="margin-bottom: 0;">
-            By calculating the exact payout of your multi-leg strategy across all 10,000 simulated realities and averaging the results, the model creates a theoretical price that accounts for dynamic market conditions, creating a realistic theoretical value.
+            By discounting and averaging the expiration payoffs across all 20,000 simulated paths and aggregating across your contract quantities and positions, the model produces a dynamic theoretical valuation alongside standard analytical BSM pricing.
         </p>
     </div>
 </div>

@@ -1,16 +1,21 @@
 from flask import Flask, render_template, request, session, send_file, jsonify
+import numpy as np
 import pandas as pd
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 import os
+import re
 import copy
+import uuid
+import tempfile
 
-from monte_carlo.monte_carlo import load_price_data
+from monte_carlo.monte_carlo import load_price_data, calculate_returns
 from reports.excel_report import (
     create_report_from_strategy_result, 
     generate_payoff_data, 
     calculate_trade_details, 
     _leg_pnl, 
+    _leg_short_name,
     calculate_chart_range
 )
 
@@ -28,19 +33,98 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "amg-options-tool-dev")
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+@app.context_processor
+def _inject_asset_version():
+    css_path = BASE_DIR / "static" / "style.css"
+    version = int(css_path.stat().st_mtime) if css_path.exists() else 1
+    return {"asset_version": version}
+
+
+@app.after_request
+def _disable_stale_static_cache(response):
+    if request.path.startswith("/static/") or response.mimetype == "text/html":
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
 TEMPLATE_PATH = BASE_DIR / "templates" / "AMG_Excel.xlsx"
-REPORT_DIR = BASE_DIR / "reports"
-REPORT_PATH = REPORT_DIR / "AMG_Options_Report.xlsx"
+SESSION_STORAGE_ROOT = Path(tempfile.gettempdir()) / "amg_options_sessions"
+
+
+def _get_user_session_dir():
+    """Return an isolated per-user directory so downloads & large pastes never collide."""
+    sid = session.get("sid")
+    if not sid or not re.fullmatch(r"[0-9a-f]{32}", str(sid)):
+        sid = uuid.uuid4().hex
+        session["sid"] = sid
+        session.modified = True
+    user_dir = SESSION_STORAGE_ROOT / sid
+    user_dir.mkdir(parents=True, exist_ok=True)
+    return user_dir
+
+
+def _load_session_historical_text():
+    path = _get_user_session_dir() / "historical_data.txt"
+    if path.exists():
+        return path.read_text(encoding="utf-8")
+    return session.get("historical_data", "")
+
+
+def _save_session_historical_text(text):
+    path = _get_user_session_dir() / "historical_data.txt"
+    path.write_text(text or "", encoding="utf-8")
+    # Remove any legacy large string from cookie session to avoid 4KB cookie overflow
+    session.pop("historical_data", None)
+
+
+def _sanitize_filename_part(text):
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", (text or "").strip()).strip("_")
+    return cleaned[:40]
+
+
+def _build_download_filename(ticker="", strategy_name=""):
+    parts = []
+    t_part = _sanitize_filename_part(ticker).upper()
+    s_part = _sanitize_filename_part(strategy_name)
+    if t_part:
+        parts.append(t_part)
+    if s_part:
+        parts.append(s_part)
+    if parts:
+        return "_".join(parts) + "_AMG_Report.xlsx"
+    return "AMG_Options_Report.xlsx"
+
 
 @app.route("/download-report")
 def download_report():
-    if not REPORT_PATH.exists():
-        return "No report has been generated yet.", 404
+    user_report_path = _get_user_session_dir() / "AMG_Options_Report.xlsx"
+    legs = session.get("legs", [])
+    totals = session.get("totals", None)
+
+    if not user_report_path.exists():
+        if not legs or totals is None:
+            return "No report has been generated yet.", 404
+        spot_price = session.get("spot_price", legs[0]["S"])
+        create_report_from_strategy_result(
+            strategy_result={"legs": legs, "totals": totals},
+            spot_price=spot_price,
+            template_path=TEMPLATE_PATH,
+            output_path=user_report_path,
+            sector=session.get("sector", ""),
+            strategy_name=session.get("strategy_name", ""),
+        )
+
+    buf = BytesIO(user_report_path.read_bytes())
+    buf.seek(0)
+    download_name = _build_download_filename(
+        ticker=session.get("ticker", ""),
+        strategy_name=session.get("strategy_name", ""),
+    )
 
     return send_file(
-        REPORT_PATH,
+        buf,
         as_attachment=True,
-        download_name="AMG_Options_Report.xlsx",
+        download_name=download_name,
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
 
@@ -68,7 +152,8 @@ def _extract_form_values(form):
 
 
 def _leg_to_form_values(leg):
-    """Populate leg form inputs from an existing stored leg."""
+    """Populate leg form inputs from an existing stored leg (converting decimals to %)."""
+    raw_r = leg.get("risk_free_rate", leg.get("r", None))
     return {
         "asset_class": leg.get("asset_class", "equity"),
         "option_type": leg.get("option_type", "call"),
@@ -78,28 +163,132 @@ def _leg_to_form_values(leg):
         "current_date": leg.get("current_date", ""),
         "expiration_date": leg.get("expiration_date", ""),
         "K": str(leg.get("K", "")),
-        "r": str(leg.get("risk_free_rate", leg.get("r", ""))),
-        "foreign_risk_free_rate": "" if leg.get("rf") is None else str(leg.get("rf")),
-        "q": str(leg.get("q", 0)),
+        "r": "" if raw_r is None or str(raw_r) == "" else f"{float(raw_r) * 100.0:.6g}",
+        "foreign_risk_free_rate": "" if leg.get("rf") is None else f"{float(leg['rf']) * 100.0:.6g}",
+        "q": f"{float(leg.get('q', 0)) * 100.0:.6g}",
         "actual_price": str(leg.get("actual_price", "")),
         "volatility_method": leg.get("volatility_method", "manual"),
-        "volatility": "" if leg.get("sigma") is None else f"{float(leg['sigma']):.6g}",
+        "volatility": "" if leg.get("sigma") is None else f"{float(leg['sigma']) * 100.0:.6g}",
     }
+
+
+def _parse_historical_or_manual_spot(historical_text, manual_spot_str):
+    """Resolve Spot Price S from pasted historical data, or from manual_spot when testing without history."""
+    if historical_text and historical_text.strip():
+        data = pd.read_csv(StringIO(historical_text), sep=None, engine="python")
+        cleaned_data = load_price_data(data)
+        S = float(cleaned_data["Last Price"].iloc[-1])
+        return S, cleaned_data, data
+
+    if manual_spot_str is not None and str(manual_spot_str).strip() != "":
+        S = float(str(manual_spot_str).replace(",", "").replace("$", "").strip())
+        if S <= 0:
+            raise ValueError("Manual Spot Price must be greater than 0.")
+        return S, None, None
+
+    raise ValueError(
+        "Provide Historical Data, or enter a Spot Price (S) to test without historical data."
+    )
+
+
+def _collect_data_warnings(historical_text, cleaned_data, legs):
+    """Return non-blocking sanity warnings for suspicious pastes or unit mismatches."""
+    warnings = []
+
+    if historical_text and historical_text.strip() and cleaned_data is not None:
+        raw_lines = [
+            ln.strip()
+            for ln in historical_text.strip().splitlines()
+            if ln.strip() and any(ch.isdigit() for ch in ln)
+        ]
+        dropped_rows = max(0, len(raw_lines) - len(cleaned_data))
+        if dropped_rows >= 3:
+            warnings.append(
+                f"{dropped_rows} rows in Historical Data could not be parsed and were skipped — check for DD/MM/YYYY date formatting or malformed values."
+            )
+
+        if len(cleaned_data) < 30:
+            warnings.append(
+                f"Only {len(cleaned_data)} valid price observations found (at least 30 returns are required to run GARCH Monte Carlo)."
+            )
+        elif len(cleaned_data) < 60:
+            warnings.append(
+                f"Historical sample is relatively short ({len(cleaned_data)} observations); 60+ trading days are recommended for stable GARCH estimation."
+            )
+
+        rets = calculate_returns(cleaned_data)
+        if not rets.empty:
+            max_idx = int(np.argmax(np.abs(rets.to_numpy())))
+            max_move = float(rets.iloc[max_idx])
+            if abs(max_move) > 0.30:
+                jump_date = cleaned_data["Date"].iloc[max_idx + 1].strftime("%Y-%m-%d")
+                pct_move = (np.exp(max_move) - 1.0) * 100.0
+                warnings.append(
+                    f"Large single-day move ({pct_move:+.1f}% on {jump_date}) detected in Historical Data — check for unadjusted stock splits, contract rolls, or paste typos."
+                )
+
+    for i, l in enumerate(legs or [], start=1):
+        s_val = float(l.get("S", 0) or 0)
+        k_val = float(l.get("K", 0) or 0)
+        if s_val > 0 and k_val > 0 and (k_val > 3.0 * s_val or k_val < s_val / 3.0):
+            warnings.append(
+                f"Leg {i} strike ({k_val:g}) is more than 3× away from Spot ({s_val:g}) — verify both use the same quoting units."
+            )
+
+        r_pct = float(l.get("risk_free_rate", l.get("r", 0)) or 0) * 100.0
+        if 0 < r_pct < 0.25:
+            warnings.append(
+                f"Leg {i} Risk-Free Rate is {r_pct:g}% — inputs now use percentages (e.g. enter 4.5 for 4.5%)."
+            )
+        elif r_pct > 25.0:
+            warnings.append(
+                f"Leg {i} Risk-Free Rate ({r_pct:g}%) is unusually high — verify percentage input."
+            )
+
+        sig_pct = float(l.get("sigma", 0) or 0) * 100.0
+        if l.get("volatility_method") == "manual" and 0 < sig_pct < 1.0:
+            warnings.append(
+                f"Leg {i} Volatility is {sig_pct:g}% — inputs now use percentages (e.g. enter 25 for 25%)."
+            )
+        elif sig_pct > 250.0:
+            warnings.append(
+                f"Leg {i} Volatility ({sig_pct:.1f}%) is unusually high — verify option pricing inputs."
+            )
+
+    return warnings
+
+
+def _price_strategy_analytical_only(legs, spot_override=None):
+    """Price and aggregate legs analytically when testing without historical data / Monte Carlo."""
+    priced_legs = []
+    for raw_leg in legs:
+        leg_copy = copy.deepcopy(raw_leg)
+        if spot_override is not None and spot_override > 0:
+            leg_copy["S"] = float(spot_override)
+        p_leg = price_leg(leg_copy)
+        p_leg["mc_price"] = None
+        p_leg["garch_volatility"] = None
+        p_leg["garch_horizon"] = None
+        priced_legs.append(p_leg)
+
+    totals = aggregate_legs(priced_legs)
+    totals["mc_price"] = None
+    totals["garch_volatility"] = None
+    return {"legs": priced_legs, "totals": totals, "garch_volatility": None}
 
 
 def _build_priced_leg_from_form():
     """Parse, validate, and price a single option leg from request.form."""
-    historical_text = _required_form_value("historical_data")
-    data = pd.read_csv(StringIO(historical_text), sep=None, engine="python")
-    cleaned_data = load_price_data(data)
-    S = float(cleaned_data["Last Price"].iloc[-1])
+    historical_text = (request.form.get("historical_data") or "").strip()
+    manual_spot_str = request.form.get("manual_spot", "")
+    S, cleaned_data, _ = _parse_historical_or_manual_spot(historical_text, manual_spot_str)
 
     asset_class = _required_form_value("asset_class")
     K = float(_required_form_value("K"))
     current_date = _required_form_value("current_date")
     expiration_date = _required_form_value("expiration_date")
-    r = float(_required_form_value("r"))
-    q = float(request.form.get("q", "0") or 0)
+    r = float(_required_form_value("r")) / 100.0
+    q = float(request.form.get("q", "0") or 0) / 100.0
     option_type = _required_form_value("option_type")
     position = _required_form_value("position")
 
@@ -113,7 +302,7 @@ def _build_priced_leg_from_form():
 
     rf = None
     if asset_class.lower() == "fx":
-        rf = float(_required_form_value("foreign_risk_free_rate"))
+        rf = float(_required_form_value("foreign_risk_free_rate")) / 100.0
 
     T = calculate_time_to_maturity(current_date, expiration_date)
     volatility_method = _required_form_value("volatility_method")
@@ -125,7 +314,7 @@ def _build_priced_leg_from_form():
         iv_q = r
 
     if volatility_method == "manual":
-        sigma = float(_required_form_value("volatility"))
+        sigma = float(_required_form_value("volatility")) / 100.0
     elif volatility_method == "implied":
         sigma = get_implied_volatility(
             market_price=actual_price,
@@ -168,15 +357,33 @@ def home():
 
     legs = session.get("legs", [])
     totals = session.get("totals", None)
-    historical_data_text = session.get("historical_data", "")
+    historical_data_text = _load_session_historical_text()
+    manual_spot = session.get("manual_spot", "")
+    ticker = session.get("ticker", "")
+    sector = session.get("sector", "")
+    strategy_name = session.get("strategy_name", "")
     form_values = session.get("last_form_values", DEFAULT_FORM_VALUES.copy())
     editing_index = session.get("editing_index", None)
 
     if request.method == "POST":
         action = request.form.get("action")
-        if "historical_data" in request.form and request.form.get("historical_data", "").strip():
-            historical_data_text = request.form.get("historical_data", "")
-            session["historical_data"] = historical_data_text
+
+        if "historical_data" in request.form:
+            submitted_hist = request.form.get("historical_data", "")
+            if action != "clear":
+                historical_data_text = submitted_hist
+                _save_session_historical_text(historical_data_text)
+
+        if "manual_spot" in request.form and action != "clear":
+            manual_spot = request.form.get("manual_spot", "").strip()
+            session["manual_spot"] = manual_spot
+
+        for meta_key in ("ticker", "sector", "strategy_name"):
+            if meta_key in request.form and action != "clear":
+                session[meta_key] = request.form.get(meta_key, "").strip()
+        ticker = session.get("ticker", "")
+        sector = session.get("sector", "")
+        strategy_name = session.get("strategy_name", "")
 
         try:
             if action == "clear":
@@ -184,10 +391,21 @@ def home():
                 session["totals"] = None
                 session["report_ready"] = False
                 session["editing_index"] = None
+                session["manual_spot"] = ""
+                session["ticker"] = ""
+                session["sector"] = ""
+                session["strategy_name"] = ""
+                user_report = _get_user_session_dir() / "AMG_Options_Report.xlsx"
+                if user_report.exists():
+                    user_report.unlink()
                 session.modified = True
                 legs = []
                 totals = None
                 editing_index = None
+                manual_spot = ""
+                ticker = ""
+                sector = ""
+                strategy_name = ""
 
             elif action == "add_leg":
                 form_values = _extract_form_values(request.form)
@@ -195,6 +413,7 @@ def home():
                 leg, cleaned_data, historical_data_text = _build_priced_leg_from_form()
                 legs.append(leg)
                 session["legs"] = legs
+                session["spot_price"] = float(leg["S"])
                 session["totals"] = None
                 session["report_ready"] = False
                 session["editing_index"] = None
@@ -226,6 +445,7 @@ def home():
                 leg, cleaned_data, historical_data_text = _build_priced_leg_from_form()
                 legs[idx] = leg
                 session["legs"] = legs
+                session["spot_price"] = float(leg["S"])
                 session["totals"] = None
                 session["report_ready"] = False
                 session["editing_index"] = None
@@ -253,48 +473,99 @@ def home():
                 if not legs:
                     raise ValueError("Add at least one option before calculating.")
 
-                historical_text = _required_form_value("historical_data")
-                historical_data_text = historical_text
-                session["historical_data"] = historical_data_text
-                historical_df = pd.read_csv(StringIO(historical_text), sep=None, engine="python")
-                cleaned_data = load_price_data(historical_df)
+                hist_input = request.form.get("historical_data")
+                if hist_input is not None:
+                    historical_data_text = hist_input
+                    _save_session_historical_text(historical_data_text)
 
-                strategy_result = price_strategy(
-                    historical_data=historical_df,
-                    legs=legs,
-                    n_paths=10000,
-                    trading_days=252,
-                    seed=42,
-                )
+                if historical_data_text and historical_data_text.strip():
+                    S, cleaned_data, historical_df = _parse_historical_or_manual_spot(
+                        historical_data_text, manual_spot
+                    )
+                    for l in legs:
+                        l["S"] = S
+                    strategy_result = price_strategy(
+                        historical_data=historical_df,
+                        legs=legs,
+                        n_paths=10000,
+                        trading_days=252,
+                        seed=42,
+                    )
+                    spot_val = S
+                else:
+                    spot_fallback = manual_spot if manual_spot else str(legs[0].get("S", ""))
+                    S, cleaned_data, _ = _parse_historical_or_manual_spot("", spot_fallback)
+                    strategy_result = _price_strategy_analytical_only(legs, spot_override=S)
+                    spot_val = S
 
                 legs = strategy_result["legs"]
                 totals = strategy_result["totals"]
 
                 session["legs"] = legs
                 session["totals"] = totals
-                session["spot_price"] = float(cleaned_data["Last Price"].iloc[-1])
+                session["spot_price"] = float(spot_val)
                 session["report_ready"] = False
                 session.modified = True
 
             elif action == "generate":
-                if not legs or not totals:
-                    raise ValueError("Calculate the strategy first.")
+                if not legs:
+                    raise ValueError("Add at least one option leg before generating a report.")
 
-                historical_text = request.form.get("historical_data") or historical_data_text
-                if not historical_text or not historical_text.strip():
-                    raise ValueError("Missing form field: historical_data")
-                historical_df = pd.read_csv(StringIO(historical_text), sep=None, engine="python")
-                cleaned_data = load_price_data(historical_df)
+                hist_input = request.form.get("historical_data")
+                if hist_input is not None:
+                    historical_data_text = hist_input
+                    _save_session_historical_text(historical_data_text)
 
-                strategy_result = {"legs": legs, "totals": totals}
-                REPORT_DIR.mkdir(exist_ok=True)
-                spot_price = session.get("spot_price", legs[0]["S"])
+                # If totals were not calculated yet, compute automatically
+                if totals is None:
+                    if historical_data_text and historical_data_text.strip():
+                        S, cleaned_data, historical_df = _parse_historical_or_manual_spot(
+                            historical_data_text, manual_spot
+                        )
+                        for l in legs:
+                            l["S"] = S
+                        strategy_result = price_strategy(
+                            historical_data=historical_df,
+                            legs=legs,
+                            n_paths=10000,
+                            trading_days=252,
+                            seed=42,
+                        )
+                        spot_price = S
+                    else:
+                        spot_fallback = manual_spot if manual_spot else str(legs[0].get("S", ""))
+                        S, cleaned_data, _ = _parse_historical_or_manual_spot("", spot_fallback)
+                        strategy_result = _price_strategy_analytical_only(legs, spot_override=S)
+                        spot_price = S
+                    legs = strategy_result["legs"]
+                    totals = strategy_result["totals"]
+                    session["legs"] = legs
+                    session["totals"] = totals
+                    session["spot_price"] = float(spot_price)
+                else:
+                    if historical_data_text and historical_data_text.strip():
+                        try:
+                            _, cleaned_data, _ = _parse_historical_or_manual_spot(
+                                historical_data_text, manual_spot
+                            )
+                        except Exception:
+                            cleaned_data = None
+                    spot_price = session.get("spot_price", legs[0]["S"])
+
+                strategy_result = {
+                    "legs": legs,
+                    "totals": totals,
+                    "garch_volatility": totals.get("garch_volatility"),
+                }
+                user_report_path = _get_user_session_dir() / "AMG_Options_Report.xlsx"
 
                 create_report_from_strategy_result(
                     strategy_result=strategy_result,
                     spot_price=spot_price,
                     template_path=TEMPLATE_PATH,
-                    output_path=REPORT_PATH,
+                    output_path=user_report_path,
+                    sector=sector,
+                    strategy_name=strategy_name,
                 )
 
                 session["report_ready"] = True
@@ -305,14 +576,29 @@ def home():
             if action in ("add_leg", "update_leg"):
                 form_values = _extract_form_values(request.form)
 
+    if cleaned_data is None and historical_data_text and historical_data_text.strip():
+        try:
+            _, cleaned_data, _ = _parse_historical_or_manual_spot(historical_data_text, manual_spot)
+        except Exception:
+            cleaned_data = None
+
+    warnings = _collect_data_warnings(historical_data_text, cleaned_data, legs)
+    download_filename = _build_download_filename(ticker=ticker, strategy_name=strategy_name)
+
     return render_template(
         "index.html",
         cleaned_data=cleaned_data,
         error=error,
+        warnings=warnings,
         leg=leg,
         legs=legs,
         totals=totals,
         historical_data=historical_data_text,
+        manual_spot=manual_spot,
+        ticker=ticker,
+        sector=sector,
+        strategy_name=strategy_name,
+        download_filename=download_filename,
         form_values=form_values,
         editing_index=editing_index,
         report_ready=session.get("report_ready", False),
@@ -382,6 +668,120 @@ def _parse_sandbox_leg_dict(data, global_spot, global_tte=30):
     return price_leg(leg)
 
 
+def _build_wide_spot_grid(spot, legs, min_floor=0.0, core_points=120, wing_points=120):
+    """
+    Build a wide underlying price grid so panning and zooming out never cut off
+    curves abruptly, while returning the focused initial viewport [view_low, view_high].
+    Exact spot and strike values are included so payoff kinks stay sharp at any zoom.
+    """
+    strikes = [float(l.get("K", 0)) for l in legs if float(l.get("K", 0)) > min_floor]
+    relevant = [spot] + strikes
+    low_anchor = min(relevant)
+    high_anchor = max(relevant)
+    base_span = max(high_anchor - low_anchor, spot * 0.20, 2.0)
+    view_low = max(min_floor, low_anchor - 0.60 * base_span)
+    view_high = high_anchor + 0.60 * base_span
+    if view_high <= view_low:
+        view_high = view_low + max(spot * 0.20, 2.0)
+
+    max_anchor = max([spot, view_high] + strikes)
+    grid_low = min_floor
+    grid_high = max(max_anchor * 2.5, view_high * 1.8, 10.0)
+
+    left_wing = (
+        list(pd.Series(range(wing_points // 2 + 1)).mul((view_low - grid_low) / max(wing_points // 2, 1)).add(grid_low))
+        if view_low > grid_low
+        else []
+    )
+    core = [
+        view_low + i * (view_high - view_low) / max(core_points - 1, 1)
+        for i in range(core_points)
+    ]
+    right_count = max(wing_points - len(left_wing), 20)
+    right_wing = [
+        view_high + i * (grid_high - view_high) / max(right_count - 1, 1)
+        for i in range(right_count)
+    ]
+
+    exact_knots = [p for p in ([spot] + strikes) if p >= min_floor]
+    combined = sorted({round(float(x), 6) for x in (left_wing + core + right_wing + exact_knots) if x >= min_floor})
+    return combined, [round(float(view_low), 6), round(float(view_high), 6)]
+
+
+def _calculate_breakevens(legs):
+    """Calculate exact analytical expiration breakeven underlying prices."""
+    if not legs:
+        return []
+    strikes = sorted({
+        float(l.get("K", 0))
+        for l in legs
+        if float(l.get("K", 0)) > 0
+    })
+    max_k = max(strikes) if strikes else 100.0
+    knots = [0.0] + strikes + [max(max_k * 5.0, max_k + 500.0)]
+
+    def total_pnl(s):
+        return sum(_leg_pnl(s, l) for l in legs)
+
+    roots = []
+    for i in range(len(knots) - 1):
+        x0, x1 = knots[i], knots[i + 1]
+        if x1 <= x0:
+            continue
+        y0, y1 = total_pnl(x0), total_pnl(x1)
+        if abs(y0) <= 1e-9 and abs(y1) > 1e-9 and x0 > 0:
+            roots.append(round(x0, 4))
+        elif y0 * y1 < 0:
+            root = x0 - y0 * (x1 - x0) / (y1 - y0)
+            if root >= 0:
+                roots.append(round(root, 4))
+    if abs(total_pnl(knots[-1])) <= 1e-9 and len(knots) >= 2 and abs(total_pnl(knots[-2])) > 1e-9:
+        roots.append(round(knots[-1], 4))
+
+    # Deduplicate close roots
+    deduped = []
+    for r_val in sorted(roots):
+        if not deduped or abs(r_val - deduped[-1]) > 1e-3:
+            deduped.append(round(r_val, 2))
+    return deduped
+
+
+@app.route('/api/session-strategy', methods=['GET'])
+def api_session_strategy():
+    """Return the active Report Generator strategy from session for P/L & Greeks tabs."""
+    legs = session.get("legs", [])
+    if not legs:
+        return jsonify({"has_strategy": False, "legs": []})
+
+    spot = float(session.get("spot_price") or legs[0].get("S", 100.0))
+    tte_days = max(1, min(365, int(round(float(legs[0].get("T", 30 / 365.0)) * 365))))
+    r_pct = round(float(legs[0].get("risk_free_rate", legs[0].get("r", 0.05))) * 100.0, 4)
+
+    serialized = []
+    for l in legs:
+        act_p = float(l.get("actual_price", 0) or 0)
+        theo_p = float(l.get("price", 0) or 0)
+        eff_price = act_p if act_p > 1e-8 else round(theo_p, 4)
+        serialized.append({
+            "position": l.get("position", "long"),
+            "option_type": l.get("option_type", "call"),
+            "K": float(l.get("K", spot)),
+            "actual_price": eff_price,
+            "iv_pct": round(float(l.get("sigma", 0.2)) * 100.0, 2),
+            "contracts": int(l.get("contracts", 1)),
+            "multiplier": float(l.get("multiplier", 100)),
+            "volatility_method": l.get("volatility_method", "implied"),
+        })
+
+    return jsonify({
+        "has_strategy": True,
+        "spot_price": round(spot, 4),
+        "tte_days": tte_days,
+        "r_pct": r_pct,
+        "legs": serialized,
+    })
+
+
 @app.route('/api/pnl', methods=['POST'])
 def api_pnl():
     req = request.json
@@ -394,12 +794,23 @@ def api_pnl():
     if not parsed_legs:
         return jsonify({"error": "No legs provided."}), 400
 
-    chart_start, chart_step, rows = generate_payoff_data(spot, parsed_legs)
+    grid, view_x_range = _build_wide_spot_grid(spot, parsed_legs, min_floor=0.0)
     details = calculate_trade_details(parsed_legs)
+    breakevens = _calculate_breakevens(parsed_legs)
+    details["breakevens"] = breakevens
     
     chart_data = {
-        "underlying": [r["underlying"] for r in rows],
-        "total": [r["total"] for r in rows]
+        "underlying": grid,
+        "total": [sum(_leg_pnl(u, l) for l in parsed_legs) for u in grid],
+        "leg_series": [
+            {
+                "label": _leg_short_name(l),
+                "values": [_leg_pnl(u, l) for u in grid],
+            }
+            for l in parsed_legs
+        ],
+        "view_x_range": view_x_range,
+        "breakevens": breakevens,
     }
     return jsonify({"chart": chart_data, "details": details})
 
@@ -415,12 +826,16 @@ def api_greeks():
     if not parsed_legs:
         return jsonify({"error": "No legs provided."}), 400
     
-    chart_start, chart_step = calculate_chart_range(spot, parsed_legs, points=100)
+    min_positive_spot = max(0.01, spot * 0.02)
+    grid, view_x_range = _build_wide_spot_grid(
+        spot, parsed_legs, min_floor=min_positive_spot, core_points=110, wing_points=90
+    )
     
     results = {
         'chart': {
             'underlying': [], 'payoff_exp': [], 'pnl_tte': [], 
-            'delta': [], 'gamma': [], 'vega': [], 'theta': [], 'rho': []
+            'delta': [], 'gamma': [], 'vega': [], 'theta': [], 'rho': [],
+            'view_x_range': view_x_range,
         },
         'aggregates': {},
         'legs': []
@@ -436,10 +851,14 @@ def api_greeks():
         try:
             p_leg = price_leg(temp_l)
             current_priced_legs.append(p_leg)
-            # Track cost basis: Price * Qty * Sign
+            # Track cost basis: use entered Price, or lock in calculated BSM price at entry spot when in IV-input mode
             qty = p_leg.get("quantity", 1)
             sign = 1 if p_leg.get("position") == "long" else -1
-            initial_cost += p_leg.get("actual_price", 0) * qty * sign
+            unit_cost = p_leg.get("actual_price", 0)
+            if unit_cost <= 1e-8 or l.get("volatility_method") == "manual":
+                unit_cost = p_leg.get("price", 0)
+                l["actual_price"] = unit_cost
+            initial_cost += unit_cost * qty * sign
         except:
             pass
             
@@ -466,9 +885,8 @@ def api_greeks():
             'rho': leg.get('rho', 0) / 100.0
         })
         
-    # --- Calculate Chart Arrays (The 100-point curve) ---
-    for i in range(100):
-        current_spot = chart_start + i * chart_step
+    # --- Calculate Chart Arrays across the wide grid ---
+    for current_spot in grid:
         results['chart']['underlying'].append(current_spot)
         
         priced_legs = []

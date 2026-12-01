@@ -4,15 +4,19 @@
 <!-- Top Stats Bar -->
 <div class="card" style="margin-bottom: 30px; padding: 25px 36px;">
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 30px;">
-        
-        <div style="display: flex; gap: 30px; align-items: flex-end;">
-            <div class="form-group" style="margin: 0; min-width: 140px;">
+
+        <div style="display: flex; gap: 24px; align-items: flex-end; flex-wrap: wrap;">
+            <div class="form-group" style="margin: 0; min-width: 130px;">
                 <label>Underlying Spot</label>
-                <input type="number" id="global_spot" style="font-weight: 600; color: var(--amg-navy); padding: 10px;" placeholder="0.00" onchange="triggerCalc()">
+                <input type="number" id="global_spot" step="any" style="font-weight: 600; color: var(--amg-navy); padding: 10px;" placeholder="100.00" oninput="triggerCalc(false, false)">
             </div>
-            <div class="form-group" style="margin: 0; min-width: 180px;">
+            <div class="form-group" style="margin: 0; min-width: 120px;">
+                <label>Rate (r) (%)</label>
+                <input type="number" id="global_rate" step="any" value="5.0" style="font-weight: 600; color: var(--amg-navy); padding: 10px;" placeholder="5.00" oninput="triggerCalc(true, false)">
+            </div>
+            <div class="form-group" style="margin: 0; min-width: 170px;">
                 <label>Days to Expiry (TTE): <span id="tteLabel" style="color: var(--amg-navy); font-size: 13px;">30</span></label>
-                <input type="range" id="tteSlider" min="1" max="365" value="30" oninput="updateTteLabel(); triggerCalc()" style="padding: 0; border: none; height: 38px;">
+                <input type="range" id="tteSlider" min="1" max="365" value="30" oninput="updateTteLabel(); triggerCalc(true, false)" style="padding: 0; border: none; height: 38px;">
             </div>
         </div>
 
@@ -24,46 +28,73 @@
             <div class="data-item"><div class="data-label">Vega</div><div class="data-value" id="agg_vega">0.00</div></div>
             <div class="data-item"><div class="data-label">Rho</div><div class="data-value" id="agg_rho">0.00</div></div>
         </div>
-        
+
     </div>
 </div>
 
 <!-- Chart Section -->
-<div class="card" style="position: relative; padding: 20px 36px;">
-    <div style="position: absolute; top: 30px; left: 36px; z-index: 10;">
-        <select id="greekSelector" style="width: 140px; padding: 8px 12px; font-weight: 600; box-shadow: 0 4px 6px rgba(0,0,0,0.05);" onchange="drawChart()">
-            <option value="delta">Delta</option>
-            <option value="gamma">Gamma</option>
-            <option value="vega">Vega</option>
-            <option value="theta">Theta</option>
-            <option value="rho">Rho</option>
-        </select>
+<div class="card" style="padding: 22px 28px;">
+    <div class="tv-chart-header" style="border-bottom: 1px solid #e4e7ec; padding-bottom: 12px; margin-bottom: 10px;">
+        <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 14px;">
+            <div class="tv-btn-group" id="greekPillBar" role="tablist" aria-label="Select Greek">
+                <button type="button" class="tv-btn active" data-greek="delta" onclick="selectGreek('delta')">Delta</button>
+                <button type="button" class="tv-btn" data-greek="gamma" onclick="selectGreek('gamma')">Gamma</button>
+                <button type="button" class="tv-btn" data-greek="vega" onclick="selectGreek('vega')">Vega</button>
+                <button type="button" class="tv-btn" data-greek="theta" onclick="selectGreek('theta')">Theta</button>
+                <button type="button" class="tv-btn" data-greek="rho" onclick="selectGreek('rho')">Rho</button>
+            </div>
+            <div class="tv-legend">
+                <span class="tv-legend-item"><span class="tv-legend-swatch"></span>Exp Payoff</span>
+                <span class="tv-legend-item"><span class="tv-legend-swatch dotted"></span>TTE P&amp;L</span>
+                <span class="tv-legend-item"><span class="tv-legend-swatch dashed"></span><span id="legendGreekLabel">Delta</span></span>
+            </div>
+        </div>
+
+        <div class="tv-btn-group">
+            <button type="button" class="tv-btn tv-btn-icon" onclick="zoomGreeksChart(0.75)" title="Zoom in" aria-label="Zoom in">
+                <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M7 2.5v9M2.5 7h9"/></svg>
+            </button>
+            <button type="button" class="tv-btn tv-btn-icon" onclick="zoomGreeksChart(1 / 0.75)" title="Zoom out" aria-label="Zoom out">
+                <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2.5 7h9"/></svg>
+            </button>
+            <button type="button" class="tv-btn" onclick="resetGreeksChart()" title="Reset zoom" aria-label="Reset zoom">Reset</button>
+        </div>
     </div>
-    <div id="mainChart" style="height: 500px; width: 100%;"></div>
+    <div class="chart-wrapper">
+        <div id="mainChart" style="height: 490px; width: 100%;"></div>
+    </div>
 </div>
 
 <!-- Bottom Inline Legs Table -->
 <div class="card">
-    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 22px;">
-        <h2 style="margin: 0;">Active Structure</h2>
-        <button class="btn btn-primary" style="padding: 10px 20px;" onclick="addEmptyLeg()">+ Add Leg</button>
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 22px;">
+        <h2 style="margin: 0; border-bottom: none; padding-bottom: 0;">Active Structure</h2>
+        <div style="display: flex; gap: 10px; align-items: center;">
+            <button type="button" id="loadSessionBtn" class="btn btn-secondary" style="display: none; padding: 10px 16px;" onclick="loadSessionStrategy()">Load Report Strategy</button>
+            <button type="button" class="btn btn-primary" style="padding: 10px 20px;" onclick="addEmptyLeg()">+ Add Leg</button>
+        </div>
     </div>
-    
-    <div style="display: grid; grid-template-columns: repeat(6, 1fr) repeat(5, 0.8fr) 0.5fr; gap: 10px; border-bottom: 2px solid var(--border-gray); padding-bottom: 12px; margin-bottom: 15px;">
+
+    <div style="display: grid; grid-template-columns: repeat(6, 1fr) repeat(5, 0.8fr) 0.5fr; gap: 10px; align-items: center; border-bottom: 2px solid var(--border-gray); padding-bottom: 10px; margin-bottom: 15px;">
         <div class="data-label" style="margin:0;">Strike</div>
         <div class="data-label" style="margin:0;">Type</div>
         <div class="data-label" style="margin:0;">Position</div>
         <div class="data-label" style="margin:0;">Qty</div>
         <div class="data-label" style="margin:0;">Mult</div>
-        <div class="data-label" style="margin:0;">Price</div>
-        <div class="data-label" style="margin:0; text-align: right;">IV %</div>
+        <div>
+            <select id="quoteModeSelect" class="header-mode-select" onchange="switchQuoteMode(this.value)" title="Choose whether to enter Option Price or Implied Volatility (%)">
+                <option value="price" selected>Price</option>
+                <option value="iv">IV %</option>
+            </select>
+        </div>
+        <div class="data-label" id="computedQuoteHeader" style="margin:0; text-align: right;">IV %</div>
         <div class="data-label" style="margin:0; text-align: right;">Theo</div>
         <div class="data-label" style="margin:0; text-align: right;">Delta</div>
         <div class="data-label" style="margin:0; text-align: right;">Gamma</div>
         <div class="data-label" style="margin:0; text-align: right;">Vega</div>
         <div></div>
     </div>
-    
+
     <div id="activeLegsContainer" style="display: flex; flex-direction: column; gap: 8px;"></div>
 </div>
 
@@ -72,17 +103,198 @@ let activeLegs = [];
 let debounceTimer;
 let currentChartData = null;
 let currentLegData = [];
+let greeksDefaultRanges = null;
+let pendingPreserveZoom = false;
+let quoteInputMode = 'price';
+let cachedSessionStrategy = null;
+let selectedGreek = 'delta';
+
+function selectGreek(greek) {
+    selectedGreek = greek;
+    document.querySelectorAll('#greekPillBar .tv-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-greek') === greek);
+    });
+    const labelEl = document.getElementById('legendGreekLabel');
+    if (labelEl) labelEl.innerText = greek.charAt(0).toUpperCase() + greek.slice(1);
+    drawChart(true, true);
+}
+
+function buildSplitFillSeries(xArr, yArr) {
+    const xs = [];
+    const pos = [];
+    const neg = [];
+    for (let i = 0; i < xArr.length; i++) {
+        const x = xArr[i];
+        const y = yArr[i];
+        if (i > 0) {
+            const prevY = yArr[i - 1];
+            if ((prevY < 0 && y > 0) || (prevY > 0 && y < 0)) {
+                const xZero = xArr[i - 1] - prevY * (x - xArr[i - 1]) / (y - prevY);
+                xs.push(xZero);
+                pos.push(0);
+                neg.push(0);
+            }
+        }
+        xs.push(x);
+        pos.push(y > 0 ? y : 0);
+        neg.push(y < 0 ? y : 0);
+    }
+    return { xs, pos, neg };
+}
+
+async function checkSessionStrategy() {
+    try {
+        const res = await fetch('/api/session-strategy');
+        const info = await res.json();
+        if (info && info.has_strategy && info.legs.length > 0) {
+            cachedSessionStrategy = info;
+            const btn = document.getElementById('loadSessionBtn');
+            btn.innerText = `Load Report Strategy (${info.legs.length})`;
+            btn.style.display = 'inline-block';
+        }
+    } catch (e) {}
+}
+
+function loadSessionStrategy() {
+    if (!cachedSessionStrategy) return;
+    document.getElementById('global_spot').value = cachedSessionStrategy.spot_price;
+    document.getElementById('global_rate').value = cachedSessionStrategy.r_pct;
+    document.getElementById('tteSlider').value = cachedSessionStrategy.tte_days;
+    updateTteLabel();
+
+    const allManualIv = cachedSessionStrategy.legs.every(l => l.volatility_method === 'manual');
+    quoteInputMode = allManualIv ? 'iv' : 'price';
+    document.getElementById('quoteModeSelect').value = quoteInputMode;
+    document.getElementById('computedQuoteHeader').innerText = quoteInputMode === 'iv' ? 'Price' : 'IV %';
+
+    activeLegs = cachedSessionStrategy.legs.map(l => ({
+        position: l.position,
+        option_type: l.option_type,
+        K: l.K,
+        actual_price: l.actual_price,
+        iv_pct: l.iv_pct || 20.0,
+        contracts: l.contracts,
+        multiplier: l.multiplier
+    }));
+    triggerCalc(false);
+}
+
+function switchQuoteMode(newMode) {
+    quoteInputMode = newMode;
+    document.getElementById('computedQuoteHeader').innerText = newMode === 'iv' ? 'Price' : 'IV %';
+    activeLegs.forEach((leg, i) => {
+        const metrics = currentLegData[i];
+        if (newMode === 'iv') {
+            if (metrics && Number.isFinite(metrics.iv) && metrics.iv > 0) {
+                leg.iv_pct = Number(metrics.iv.toFixed(2));
+            } else if (!leg.iv_pct) {
+                leg.iv_pct = 20.0;
+            }
+        } else {
+            if (metrics && Number.isFinite(metrics.theor) && metrics.theor > 0) {
+                leg.actual_price = Number(metrics.theor.toFixed(2));
+            }
+        }
+    });
+    triggerCalc(true);
+}
+
+function computeBoundedRange(xArr, yArrays, xRange, includeZero = false) {
+    let minV = includeZero ? 0 : Infinity;
+    let maxV = includeZero ? 0 : -Infinity;
+    for (let i = 0; i < xArr.length; i++) {
+        if (xArr[i] >= xRange[0] && xArr[i] <= xRange[1]) {
+            for (const arr of yArrays) {
+                const v = arr[i];
+                if (Number.isFinite(v)) {
+                    if (v < minV) minV = v;
+                    if (v > maxV) maxV = v;
+                }
+            }
+        }
+    }
+    if (!Number.isFinite(minV) || !Number.isFinite(maxV)) return [-1, 1];
+    const span = maxV - minV;
+    const pad = Math.max(span * 0.15, Math.abs(maxV) * 0.1, 1e-4);
+    return [minV - pad, maxV + pad];
+}
+
+function scaleAxisRange(range, factor, minFloor = null) {
+    const mid = (range[0] + range[1]) / 2;
+    const half = ((range[1] - range[0]) / 2) * factor;
+    let low = mid - half;
+    let high = mid + half;
+    if (minFloor !== null && low < minFloor) {
+        high += (minFloor - low);
+        low = minFloor;
+    }
+    return [low, high];
+}
+
+function zoomGreeksChart(factor) {
+    const el = document.getElementById('mainChart');
+    if (!el || !el._fullLayout) return;
+    const curX = el._fullLayout.xaxis.range.slice();
+    const curY = el._fullLayout.yaxis.range.slice();
+    const update = {
+        'xaxis.range': scaleAxisRange(curX, factor, 0),
+        'yaxis.range': scaleAxisRange(curY, factor, null)
+    };
+    if (el._fullLayout.yaxis2 && el._fullLayout.yaxis2.range) {
+        update['yaxis2.range'] = scaleAxisRange(el._fullLayout.yaxis2.range.slice(), factor, null);
+    }
+    Plotly.relayout(el, update);
+}
+
+function resetGreeksChart() {
+    const el = document.getElementById('mainChart');
+    if (!el || !el._fullLayout || !greeksDefaultRanges) return;
+    Plotly.relayout(el, {
+        'xaxis.range': greeksDefaultRanges.x.slice(),
+        'yaxis.range': greeksDefaultRanges.y.slice(),
+        'yaxis2.range': greeksDefaultRanges.y2.slice()
+    });
+}
 
 function updateTteLabel() { document.getElementById('tteLabel').innerText = document.getElementById('tteSlider').value; }
 
 function addEmptyLeg() {
     const defaultSpot = document.getElementById('global_spot').value || 100;
-    activeLegs.push({ position: 'long', option_type: 'call', K: parseFloat(defaultSpot), actual_price: 1.50, contracts: 1, multiplier: 100 });
+    activeLegs.push({ position: 'long', option_type: 'call', K: parseFloat(defaultSpot), actual_price: 1.50, iv_pct: 20.0, contracts: 1, multiplier: 100 });
     renderLegsInputs();
+    triggerCalc(false, false);
 }
 
-function updateLeg(index, field, value) { activeLegs[index][field] = value; triggerCalc(); }
-function removeLeg(index) { activeLegs.splice(index, 1); triggerCalc(); }
+function updateLeg(index, field, value) {
+    activeLegs[index][field] = value;
+    if (field === 'position') {
+        const posEl = document.getElementById(`leg_pos_${index}`);
+        if (posEl) posEl.style.color = value === 'long' ? '#10b981' : '#ef4444';
+    }
+    triggerCalc(field !== 'K', false);
+}
+
+function removeLeg(index) {
+    activeLegs.splice(index, 1);
+    renderLegsInputs();
+    triggerCalc(false, false);
+}
+
+function updateLegMetricsCells() {
+    activeLegs.forEach((leg, i) => {
+        const metrics = currentLegData[i] || { iv: 0, theor: 0, delta: 0, gamma: 0, vega: 0 };
+        const compEl = document.getElementById(`leg_comp_${i}`);
+        const theoEl = document.getElementById(`leg_theo_${i}`);
+        const deltaEl = document.getElementById(`leg_delta_${i}`);
+        const gammaEl = document.getElementById(`leg_gamma_${i}`);
+        const vegaEl = document.getElementById(`leg_vega_${i}`);
+        if (compEl) compEl.innerText = quoteInputMode === 'iv' ? `$${metrics.theor.toFixed(2)}` : `${metrics.iv.toFixed(2)}%`;
+        if (theoEl) theoEl.innerText = metrics.theor.toFixed(2);
+        if (deltaEl) deltaEl.innerText = metrics.delta.toFixed(3);
+        if (gammaEl) gammaEl.innerText = metrics.gamma.toFixed(3);
+        if (vegaEl) vegaEl.innerText = metrics.vega.toFixed(3);
+    });
+}
 
 function renderLegsInputs() {
     const container = document.getElementById('activeLegsContainer');
@@ -94,116 +306,259 @@ function renderLegsInputs() {
     let html = '';
     activeLegs.forEach((leg, i) => {
         const metrics = currentLegData[i] || { iv: 0, theor: 0, delta: 0, gamma: 0, vega: 0 };
+        const inputField = quoteInputMode === 'iv' ? 'iv_pct' : 'actual_price';
+        const inputVal = quoteInputMode === 'iv' ? (leg.iv_pct ?? 20.0) : (leg.actual_price ?? 1.50);
+        const computedCell = quoteInputMode === 'iv'
+            ? `$${metrics.theor.toFixed(2)}`
+            : `${metrics.iv.toFixed(2)}%`;
+
         // We inject inline padding overrides so the table rows stay compact inside the grid
         html += `
         <div style="display: grid; grid-template-columns: repeat(6, 1fr) repeat(5, 0.8fr) 0.5fr; gap: 10px; align-items: center; border-bottom: 1px solid #f0f4f8; padding-bottom: 8px;">
-            <div><input type="number" value="${leg.K}" onchange="updateLeg(${i}, 'K', this.value)" style="padding: 8px 10px; font-size: 13px;"></div>
+            <div><input type="number" step="any" value="${leg.K}" oninput="updateLeg(${i}, 'K', this.value)" style="padding: 8px 10px; font-size: 13px;"></div>
             <div><select onchange="updateLeg(${i}, 'option_type', this.value)" style="padding: 8px 10px; font-size: 13px;"><option value="call" ${leg.option_type==='call'?'selected':''}>Call</option><option value="put" ${leg.option_type==='put'?'selected':''}>Put</option></select></div>
-            <div><select style="padding: 8px 10px; font-size: 13px; font-weight: 600; color: ${leg.position==='long'?'#10b981':'#ef4444'};" onchange="updateLeg(${i}, 'position', this.value)"><option value="long" ${leg.position==='long'?'selected':''}>Long</option><option value="short" ${leg.position==='short'?'selected':''}>Short</option></select></div>
-            <div><input type="number" value="${leg.contracts}" onchange="updateLeg(${i}, 'contracts', this.value)" style="padding: 8px 10px; font-size: 13px;"></div>
-            <div><input type="number" value="${leg.multiplier}" onchange="updateLeg(${i}, 'multiplier', this.value)" style="padding: 8px 10px; font-size: 13px;"></div>
-            <div><input type="number" value="${leg.actual_price}" step="any" onchange="updateLeg(${i}, 'actual_price', this.value)" style="padding: 8px 10px; font-size: 13px;"></div>
-            
-            <div style="text-align: right; font-size: 13px; color: var(--text-primary); font-weight: 500;">${metrics.iv.toFixed(2)}%</div>
-            <div style="text-align: right; font-size: 13px; color: var(--text-primary); font-weight: 500;">${metrics.theor.toFixed(2)}</div>
-            <div style="text-align: right; font-size: 13px; color: var(--text-primary); font-weight: 500;">${metrics.delta.toFixed(3)}</div>
-            <div style="text-align: right; font-size: 13px; color: var(--text-primary); font-weight: 500;">${metrics.gamma.toFixed(3)}</div>
-            <div style="text-align: right; font-size: 13px; color: var(--text-primary); font-weight: 500;">${metrics.vega.toFixed(3)}</div>
-            
+            <div><select id="leg_pos_${i}" style="padding: 8px 10px; font-size: 13px; font-weight: 600; color: ${leg.position==='long'?'#10b981':'#ef4444'};" onchange="updateLeg(${i}, 'position', this.value)"><option value="long" ${leg.position==='long'?'selected':''}>Long</option><option value="short" ${leg.position==='short'?'selected':''}>Short</option></select></div>
+            <div><input type="number" min="1" value="${leg.contracts}" oninput="updateLeg(${i}, 'contracts', this.value)" style="padding: 8px 10px; font-size: 13px;"></div>
+            <div><input type="number" min="1" value="${leg.multiplier}" oninput="updateLeg(${i}, 'multiplier', this.value)" style="padding: 8px 10px; font-size: 13px;"></div>
+            <div><input type="number" value="${inputVal}" step="any" oninput="updateLeg(${i}, '${inputField}', this.value)" style="padding: 8px 10px; font-size: 13px;"></div>
+
+            <div id="leg_comp_${i}" style="text-align: right; font-size: 13px; color: var(--text-primary); font-weight: 500;">${computedCell}</div>
+            <div id="leg_theo_${i}" style="text-align: right; font-size: 13px; color: var(--text-primary); font-weight: 500;">${metrics.theor.toFixed(2)}</div>
+            <div id="leg_delta_${i}" style="text-align: right; font-size: 13px; color: var(--text-primary); font-weight: 500;">${metrics.delta.toFixed(3)}</div>
+            <div id="leg_gamma_${i}" style="text-align: right; font-size: 13px; color: var(--text-primary); font-weight: 500;">${metrics.gamma.toFixed(3)}</div>
+            <div id="leg_vega_${i}" style="text-align: right; font-size: 13px; color: var(--text-primary); font-weight: 500;">${metrics.vega.toFixed(3)}</div>
+
             <div style="text-align: right;"><button class="btn btn-danger" style="padding: 8px; width: 100%; min-width: 32px;" onclick="removeLeg(${i})">✕</button></div>
         </div>`;
     });
     container.innerHTML = html;
 }
 
-function triggerCalc() {
-    renderLegsInputs();
+function triggerCalc(preserveZoom = false, rebuildRows = true) {
+    pendingPreserveZoom = preserveZoom;
+    if (rebuildRows) renderLegsInputs();
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(fetchGreeks, 250);
+    debounceTimer = setTimeout(fetchGreeks, 150);
 }
 
 async function fetchGreeks() {
     if (activeLegs.length === 0) return;
+    const preserveZoom = pendingPreserveZoom;
+    pendingPreserveZoom = false;
     const spot = document.getElementById('global_spot').value || activeLegs[0].K;
-    
+    const ratePctRaw = document.getElementById('global_rate').value;
+    const rateDecimal = (ratePctRaw !== '' && Number.isFinite(parseFloat(ratePctRaw)))
+        ? parseFloat(ratePctRaw) / 100.0
+        : 0.05;
+
     const payload = {
         spot_price: spot, tte_days: document.getElementById('tteSlider').value,
-        legs: activeLegs.map(l => ({ ...l, asset_class: 'equity', r: 0.05, q: 0, volatility_method: 'implied' }))
+        legs: activeLegs.map(l => (
+            quoteInputMode === 'iv'
+                ? {
+                    ...l,
+                    asset_class: 'equity',
+                    r: rateDecimal,
+                    q: 0,
+                    actual_price: 0,
+                    volatility_method: 'manual',
+                    volatility: (parseFloat(l.iv_pct) || 20.0) / 100.0
+                }
+                : {
+                    ...l,
+                    asset_class: 'equity',
+                    r: rateDecimal,
+                    q: 0,
+                    volatility_method: 'implied'
+                }
+        ))
     };
 
     const response = await fetch('/api/greeks', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
     const data = await response.json();
-    
+
     currentChartData = data.chart;
     currentLegData = data.legs;
-    
+
     document.getElementById('agg_cost').innerText = "$" + data.aggregates.cost.toFixed(2);
     document.getElementById('agg_delta').innerText = data.aggregates.delta.toFixed(3);
     document.getElementById('agg_gamma').innerText = data.aggregates.gamma.toFixed(3);
     document.getElementById('agg_theta').innerText = data.aggregates.theta.toFixed(3);
     document.getElementById('agg_vega').innerText = data.aggregates.vega.toFixed(3);
     document.getElementById('agg_rho').innerText = data.aggregates.rho.toFixed(3);
-    
-    renderLegsInputs();
-    drawChart();
+
+    updateLegMetricsCells();
+    drawChart(preserveZoom, false);
 }
 
-function drawChart() {
-    if (!currentChartData) { Plotly.purge('mainChart'); return; }
+function drawChart(preserveXY = false, greekSwitched = true) {
+    const chartEl = document.getElementById('mainChart');
+    if (!currentChartData) {
+        Plotly.purge(chartEl);
+        chartEl._dblClickBound = false;
+        greeksDefaultRanges = null;
+        return;
+    }
     const spot = document.getElementById('global_spot').value || activeLegs[0].K;
-    const greekName = document.getElementById('greekSelector').value;
+    const greekName = selectedGreek;
+    const greekTitle = greekName.charAt(0).toUpperCase() + greekName.slice(1);
 
-    
+    const defaultX = currentChartData.view_x_range || [
+        Math.min(...currentChartData.underlying),
+        Math.max(...currentChartData.underlying)
+    ];
+    const defaultY = computeBoundedRange(
+        currentChartData.underlying,
+        [currentChartData.payoff_exp, currentChartData.pnl_tte],
+        defaultX,
+        true
+    );
+    const defaultY2 = computeBoundedRange(
+        currentChartData.underlying,
+        [currentChartData[greekName]],
+        defaultX,
+        false
+    );
+    greeksDefaultRanges = { x: defaultX.slice(), y: defaultY.slice(), y2: defaultY2.slice() };
+
+    let xRange = defaultX.slice();
+    let yRange = defaultY.slice();
+    let y2Range = defaultY2.slice();
+
+    if (preserveXY && chartEl && chartEl._fullLayout) {
+        xRange = chartEl._fullLayout.xaxis.range.slice();
+        yRange = chartEl._fullLayout.yaxis.range.slice();
+        if (!greekSwitched && chartEl._fullLayout.yaxis2 && chartEl._fullLayout.yaxis2.range) {
+            y2Range = chartEl._fullLayout.yaxis2.range.slice();
+        } else {
+            y2Range = computeBoundedRange(currentChartData.underlying, [currentChartData[greekName]], xRange, false);
+        }
+    }
+
+    const split = buildSplitFillSeries(currentChartData.underlying, currentChartData.payoff_exp);
+
     const traces = [
-        // 1. Expiration Payoff (Intrinsic) - AMG Primary Blue
-        { 
-            x: currentChartData.underlying, 
-            y: currentChartData.payoff_exp, 
-            type: 'scatter', 
-            mode: 'lines', 
-            name: 'Exp Payoff', 
-            line: { color: 'rgb(31, 78, 120)', width: 3 }, 
-            fill: 'tozeroy', 
-            fillcolor: 'rgba(31, 78, 120, 0.1)' 
+        // Profit / Loss subtle TradingView zone fills
+        {
+            x: split.xs,
+            y: split.pos,
+            type: 'scatter',
+            mode: 'none',
+            fill: 'tozeroy',
+            fillcolor: 'rgba(16, 185, 129, 0.11)',
+            hoverinfo: 'skip',
+            showlegend: false
         },
-        // 2. TTE Dynamic PnL (Extrinsic) - AMG Header Gray
-        { 
-            x: currentChartData.underlying, 
-            y: currentChartData.pnl_tte, 
-            type: 'scatter', 
-            mode: 'lines', 
-            name: 'TTE PnL', 
-            line: { color: 'rgb(117, 113, 113)', width: 2, dash: 'dot' } 
+        {
+            x: split.xs,
+            y: split.neg,
+            type: 'scatter',
+            mode: 'none',
+            fill: 'tozeroy',
+            fillcolor: 'rgba(239, 68, 68, 0.09)',
+            hoverinfo: 'skip',
+            showlegend: false
         },
-        // 3. Selected Greek - AMG Secondary Blue
-        { 
-            x: currentChartData.underlying, 
-            y: currentChartData[greekName], 
-            type: 'scatter', 
-            mode: 'lines', 
-            name: greekName.toUpperCase(), 
-            yaxis: 'y2', 
-            line: { color: 'rgb(87, 138, 205)', width: 2, dash: 'dash' } 
+        // 1. Expiration Payoff (Intrinsic)
+        {
+            x: currentChartData.underlying,
+            y: currentChartData.payoff_exp,
+            type: 'scatter',
+            mode: 'lines',
+            name: 'Exp Payoff',
+            line: { color: '#002278', width: 2.3 },
+            hovertemplate: 'Exp Payoff: $%{y:.2f}<extra></extra>'
+        },
+        // 2. TTE Dynamic PnL (Extrinsic)
+        {
+            x: currentChartData.underlying,
+            y: currentChartData.pnl_tte,
+            type: 'scatter',
+            mode: 'lines',
+            name: 'TTE P&L',
+            line: { color: '#64748b', width: 1.8, dash: 'dot' },
+            hovertemplate: 'TTE P&L: $%{y:.2f}<extra></extra>'
+        },
+        // 3. Selected Greek
+        {
+            x: currentChartData.underlying,
+            y: currentChartData[greekName],
+            type: 'scatter',
+            mode: 'lines',
+            name: greekTitle,
+            yaxis: 'y2',
+            line: { color: '#2563eb', width: 2, dash: 'dash' },
+            hovertemplate: `${greekTitle}: %{y:.3f}<extra></extra>`
         }
     ];
 
+    const fontStack = "Roboto, Assistant, -apple-system, BlinkMacSystemFont, sans-serif";
     const layout = {
-        title: { text: 'Dynamic Risk & Payoff', font: { size: 16, color: '#111', family: 'Montserrat, sans-serif' } },
-        plot_bgcolor: 'white', paper_bgcolor: 'white',
-        font: { color: '#111', family: 'Montserrat, sans-serif' },
-        margin: { t: 50, b: 50, l: 60, r: 60 },
-        showlegend: false, hovermode: 'x unified',
-        xaxis: { title: 'Underlying Price', gridcolor: 'rgb(192, 192, 192)', zeroline: false }, 
-        yaxis: { title: 'P&L ($)', gridcolor: 'rgb(192, 192, 192)', zerolinecolor: 'rgb(117, 113, 113)', zerolinewidth: 2, tickformat: '.2f' }, 
-        yaxis2: { title: greekName.toUpperCase(), overlaying: 'y', side: 'right', showgrid: false, zeroline: false },
-        shapes: [{ type: 'line', x0: spot, x1: spot, y0: 0, y1: 1, yref: 'paper', line: { color: 'rgb(117, 113, 113)', dash: 'dash', width: 2 } }]
+        dragmode: 'pan',
+        plot_bgcolor: 'rgba(0,0,0,0)',
+        paper_bgcolor: 'rgba(0,0,0,0)',
+        font: { color: '#64748b', family: fontStack, size: 11.5 },
+        margin: { t: 10, b: 44, l: 62, r: 58 },
+        showlegend: false,
+        hovermode: 'x unified',
+        hoverlabel: {
+            bgcolor: 'rgba(255, 255, 255, 0.96)',
+            bordercolor: '#cbd5e1',
+            font: { family: fontStack, size: 12, color: '#1e293b' }
+        },
+        xaxis: {
+            title: { text: 'Underlying Price', font: { size: 11.5, color: '#64748b' }, standoff: 10 },
+            range: xRange,
+            gridcolor: 'rgba(15, 23, 42, 0.06)',
+            zeroline: false,
+            tickfont: { size: 11, color: '#64748b' },
+            showspikes: true,
+            spikemode: 'across',
+            spikesnap: 'cursor',
+            spikecolor: 'rgba(100, 116, 139, 0.35)',
+            spikethickness: 1,
+            spikedash: 'dot'
+        },
+        yaxis: {
+            title: { text: 'P&L ($)', font: { size: 11.5, color: '#64748b' }, standoff: 10 },
+            range: yRange,
+            gridcolor: 'rgba(15, 23, 42, 0.06)',
+            zeroline: true,
+            zerolinecolor: 'rgba(15, 23, 42, 0.22)',
+            zerolinewidth: 1,
+            tickformat: '.2f',
+            tickfont: { size: 11, color: '#64748b' }
+        },
+        yaxis2: {
+            title: { text: greekTitle, font: { size: 11.5, color: '#2563eb' }, standoff: 10 },
+            range: y2Range,
+            overlaying: 'y',
+            side: 'right',
+            showgrid: false,
+            zeroline: false,
+            tickfont: { size: 11, color: '#2563eb' }
+        },
+        shapes: [{
+            type: 'line', x0: spot, x1: spot, y0: 0, y1: 1, yref: 'paper',
+            line: { color: 'rgba(100, 116, 139, 0.55)', dash: 'dash', width: 1.2 }
+        }]
     };
 
-    Plotly.newPlot('mainChart', traces, layout, {responsive: true, displayModeBar: false});
+    const config = {
+        responsive: true,
+        displayModeBar: false,
+        scrollZoom: true,
+        doubleClick: false
+    };
 
-
+    Plotly.react(chartEl, traces, layout, config);
+    if (!chartEl._dblClickBound) {
+        chartEl.on('plotly_doubleclick', resetGreeksChart);
+        chartEl._dblClickBound = true;
+    }
 }
 
 addEmptyLeg();
+checkSessionStrategy();
 </script>
 {% endblock %}

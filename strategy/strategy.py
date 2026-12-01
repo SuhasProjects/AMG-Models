@@ -1,3 +1,4 @@
+import numpy as np
 from pricing.bsm import calculate_bsm, calculate_garman_kohlhagen
 from monte_carlo.monte_carlo import load_price_data, calculate_returns, fit_garch, forecast_garch_volatility, simulate_paths, price_option_monte_carlo
 from datetime import datetime
@@ -121,9 +122,10 @@ def create_leg(
 
 
 def aggregate_legs(legs):
+    has_mc = bool(legs) and all(leg.get("mc_price") is not None for leg in legs)
     totals = {
         "price": 0.0,
-        "mc_price": 0.0,
+        "mc_price": 0.0 if has_mc else None,
         "delta": 0.0,
         "gamma": 0.0,
         "vega": 0.0,
@@ -143,7 +145,10 @@ def aggregate_legs(legs):
         quantity = leg.get("quantity", 1)
 
         for metric in totals:
-            totals[metric] += sign * quantity * leg.get(metric, 0.0)
+            if totals[metric] is None:
+                continue
+            val = leg.get(metric)
+            totals[metric] += sign * quantity * (0.0 if val is None else float(val))
 
     return totals
 
@@ -209,6 +214,13 @@ def price_strategy(
     # Fit GARCH once for the underlying
     garch_result = fit_garch(returns)
 
+    # Ensure all legs in a multi-leg strategy share the same underlying path shocks
+    shared_seed = (
+        int(np.random.default_rng().integers(0, 2**31 - 1))
+        if seed is None
+        else seed
+    )
+
     priced_legs = []
 
     for leg in legs:
@@ -243,7 +255,7 @@ def price_strategy(
             garch_result=garch_result,
             n_paths=n_paths,
             trading_days=trading_days,
-            seed=seed
+            seed=shared_seed
         )
 
         mc_price = price_option_monte_carlo(
@@ -260,12 +272,34 @@ def price_strategy(
 
         priced_legs.append(priced_leg)
 
-    # Aggregate analytical prices + Greeks
+    # Aggregate analytical & MC prices + Greeks (signed & quantity-adjusted)
     totals = aggregate_legs(priced_legs)
+
+    # Compute strategy-level GARCH volatility (vega-quantity weighted across legs,
+    # identical to any leg's garch_volatility when all legs share the same expiration)
+    strategy_garch_vol = None
+    if priced_legs:
+        vega_weights = [
+            abs(float(l.get("quantity", 1)) * float(l.get("vega", 0.0)))
+            for l in priced_legs
+        ]
+        total_vega_weight = sum(vega_weights)
+        if total_vega_weight > 1e-12:
+            strategy_garch_vol = sum(
+                w * float(l["garch_volatility"])
+                for w, l in zip(vega_weights, priced_legs)
+            ) / total_vega_weight
+        else:
+            strategy_garch_vol = sum(
+                float(l["garch_volatility"]) for l in priced_legs
+            ) / len(priced_legs)
+
+    totals["garch_volatility"] = strategy_garch_vol
 
     return {
         "legs": priced_legs,
-        "totals": totals
+        "totals": totals,
+        "garch_volatility": strategy_garch_vol,
     }
 
 def get_implied_volatility(

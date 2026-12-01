@@ -21,9 +21,12 @@
         </div>
 
         <div class="card">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 22px;">
-                <h2 style="margin-bottom: 0;">Strategy Legs</h2>
-                <button type="button" class="btn btn-primary" style="padding: 8px 16px;" onclick="addEmptyLeg()">+ Add Leg</button>
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 22px;">
+                <h2 style="margin-bottom: 0; border-bottom: none; padding-bottom: 0;">Strategy Legs</h2>
+                <div style="display: flex; gap: 8px; align-items: center;">
+                    <button type="button" id="loadSessionBtn" class="btn btn-secondary btn-sm" style="display: none;" onclick="loadSessionStrategy()">Load Report Strategy</button>
+                    <button type="button" class="btn btn-primary btn-sm" onclick="addEmptyLeg()">+ Add Leg</button>
+                </div>
             </div>
             
             <div id="activeLegsContainer" style="display: flex; flex-direction: column; gap: 15px;">
@@ -34,15 +37,34 @@
     
     <!-- Right Side: Chart & Metrics -->
     <div class="results-section">
-        <div class="card" style="height: 100%;">
-            <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-gray); padding-bottom: 15px; margin-bottom: 15px;">
-                <h2 id="rr-header" style="margin-bottom: 0; color: var(--amg-navy);">Risk/Reward: --</h2>
-                <div style="text-align: right;">
-                    <span id="max-profit" style="display: block; font-size: 13px; font-weight: 700; color: #10b981; margin-bottom: 4px;">Max Profit: --</span>
-                    <span id="max-loss" style="display: block; font-size: 13px; font-weight: 700; color: #ef4444;">Max Loss: --</span>
+        <div class="card" style="height: 100%; padding: 22px 28px;">
+            <div class="tv-chart-header" style="border-bottom: 1px solid #e4e7ec; padding-bottom: 12px; margin-bottom: 10px;">
+                <div class="tv-metrics-strip">
+                    <span class="tv-metric-item">R/R <strong id="rr-header">--</strong></span>
+                    <span class="tv-metric-sep">&middot;</span>
+                    <span class="tv-metric-item profit">Max Profit <strong id="max-profit">--</strong></span>
+                    <span class="tv-metric-sep">&middot;</span>
+                    <span class="tv-metric-item loss">Max Loss <strong id="max-loss">--</strong></span>
+                    <span class="tv-metric-sep">&middot;</span>
+                    <span class="tv-metric-item">Breakeven <strong id="breakeven-label">--</strong></span>
+                </div>
+
+                <div class="tv-btn-group" style="margin-left: auto;">
+                    <button type="button" id="showLegsBtn" class="tv-btn" onclick="toggleIndividualLegs()" title="Overlay individual option leg payoffs">
+                        Individual legs
+                    </button>
+                    <button type="button" class="tv-btn tv-btn-icon" onclick="zoomPnLChart(0.75)" title="Zoom in" aria-label="Zoom in">
+                        <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M7 2.5v9M2.5 7h9"/></svg>
+                    </button>
+                    <button type="button" class="tv-btn tv-btn-icon" onclick="zoomPnLChart(1 / 0.75)" title="Zoom out" aria-label="Zoom out">
+                        <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2.5 7h9"/></svg>
+                    </button>
+                    <button type="button" class="tv-btn" onclick="resetPnLChart()" title="Reset zoom" aria-label="Reset zoom">Reset</button>
                 </div>
             </div>
-            <div id="pnlChart" style="height: 550px; width: 100%;"></div>
+            <div class="chart-wrapper">
+                <div id="pnlChart" style="height: 540px; width: 100%;"></div>
+            </div>
         </div>
     </div>
 </div>
@@ -50,6 +72,119 @@
 <script>
 let activeLegs = [];
 let debounceTimer;
+let pnlDefaultRanges = null;
+let lastPnLResponse = null;
+let cachedSessionStrategy = null;
+let showIndividualLegs = false;
+
+function toggleIndividualLegs() {
+    showIndividualLegs = !showIndividualLegs;
+    const btn = document.getElementById('showLegsBtn');
+    if (btn) btn.classList.toggle('active', showIndividualLegs);
+    redrawCachedPnL();
+}
+
+function buildSplitFillSeries(xArr, yArr) {
+    const xs = [];
+    const pos = [];
+    const neg = [];
+    for (let i = 0; i < xArr.length; i++) {
+        const x = xArr[i];
+        const y = yArr[i];
+        if (i > 0) {
+            const prevY = yArr[i - 1];
+            if ((prevY < 0 && y > 0) || (prevY > 0 && y < 0)) {
+                const xZero = xArr[i - 1] - prevY * (x - xArr[i - 1]) / (y - prevY);
+                xs.push(xZero);
+                pos.push(0);
+                neg.push(0);
+            }
+        }
+        xs.push(x);
+        pos.push(y > 0 ? y : 0);
+        neg.push(y < 0 ? y : 0);
+    }
+    return { xs, pos, neg };
+}
+
+async function checkSessionStrategy() {
+    try {
+        const res = await fetch('/api/session-strategy');
+        const info = await res.json();
+        if (info && info.has_strategy && info.legs.length > 0) {
+            cachedSessionStrategy = info;
+            const btn = document.getElementById('loadSessionBtn');
+            btn.innerText = `Load Report (${info.legs.length})`;
+            btn.style.display = 'inline-block';
+        }
+    } catch (e) {}
+}
+
+function loadSessionStrategy() {
+    if (!cachedSessionStrategy) return;
+    document.getElementById('global_spot').value = cachedSessionStrategy.spot_price;
+    activeLegs = cachedSessionStrategy.legs.map(l => ({
+        position: l.position,
+        option_type: l.option_type,
+        K: l.K,
+        actual_price: l.actual_price,
+        contracts: l.contracts,
+        multiplier: l.multiplier
+    }));
+    renderLegs();
+}
+
+function computeBoundedRange(xArr, yArrays, xRange, includeZero = false) {
+    let minV = includeZero ? 0 : Infinity;
+    let maxV = includeZero ? 0 : -Infinity;
+    for (let i = 0; i < xArr.length; i++) {
+        if (xArr[i] >= xRange[0] && xArr[i] <= xRange[1]) {
+            for (const arr of yArrays) {
+                const v = arr[i];
+                if (Number.isFinite(v)) {
+                    if (v < minV) minV = v;
+                    if (v > maxV) maxV = v;
+                }
+            }
+        }
+    }
+    if (!Number.isFinite(minV) || !Number.isFinite(maxV)) return [-10, 10];
+    const span = maxV - minV;
+    const pad = Math.max(span * 0.14, Math.abs(maxV) * 0.1, 1);
+    return [minV - pad, maxV + pad];
+}
+
+function scaleAxisRange(range, factor, minFloor = null) {
+    const mid = (range[0] + range[1]) / 2;
+    const half = ((range[1] - range[0]) / 2) * factor;
+    let low = mid - half;
+    let high = mid + half;
+    if (minFloor !== null && low < minFloor) {
+        high += (minFloor - low);
+        low = minFloor;
+    }
+    return [low, high];
+}
+
+function zoomPnLChart(factor) {
+    const el = document.getElementById('pnlChart');
+    if (!el || !el._fullLayout) return;
+    const curX = el._fullLayout.xaxis.range.slice();
+    const curY = el._fullLayout.yaxis.range.slice();
+    Plotly.relayout(el, {
+        'xaxis.range': scaleAxisRange(curX, factor, 0),
+        'yaxis.range': scaleAxisRange(curY, factor, null)
+    });
+}
+
+function resetPnLChart() {
+    const el = document.getElementById('pnlChart');
+    if (!el || !el._fullLayout || !pnlDefaultRanges) return;
+    Plotly.relayout(el, {
+        'xaxis.range': pnlDefaultRanges.x.slice(),
+        'yaxis.range': pnlDefaultRanges.y.slice()
+    });
+}
 
 function addEmptyLeg() {
     const defaultSpot = document.getElementById('global_spot').value || 100;
@@ -71,10 +206,15 @@ function renderLegs() {
     const container = document.getElementById('activeLegsContainer');
     if (activeLegs.length === 0) {
         container.innerHTML = '<div style="text-align: center; font-size: 12px; color: var(--text-muted); padding: 20px 0;">Click "+ Add Leg" to start building a structure.</div>';
-        Plotly.purge('pnlChart');
-        document.getElementById('max-profit').innerText = "Max Profit: --";
-        document.getElementById('max-loss').innerText = "Max Loss: --";
-        document.getElementById('rr-header').innerText = "Risk/Reward: --";
+        const chartEl = document.getElementById('pnlChart');
+        Plotly.purge(chartEl);
+        chartEl._dblClickBound = false;
+        pnlDefaultRanges = null;
+        lastPnLResponse = null;
+        document.getElementById('max-profit').innerText = "--";
+        document.getElementById('max-loss').innerText = "--";
+        document.getElementById('breakeven-label').innerText = "--";
+        document.getElementById('rr-header').innerText = "--";
         return;
     }
 
@@ -145,35 +285,174 @@ async function calculatePnL() {
     const response = await fetch('/api/pnl', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
     const data = await response.json();
     if (!data.chart) return;
+    lastPnLResponse = { data, spot };
+    renderPnLPlot(false);
+}
 
-    document.getElementById('max-profit').innerText = "Max Profit: $" + data.details.max_profit;
-    document.getElementById('max-loss').innerText = "Max Loss: $" + data.details.max_loss;
-    document.getElementById('rr-header').innerText = "Risk/Reward: " + data.details.risk_reward;
+function redrawCachedPnL() {
+    if (lastPnLResponse) renderPnLPlot(true);
+}
 
-    const traceTotal = {
+function formatMoneyMetric(val) {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+        return (val < 0 ? "-$" : "$") + Math.abs(val).toFixed(2);
+    }
+    return val;
+}
+
+function renderPnLPlot(preserveZoom = false) {
+    if (!lastPnLResponse) return;
+    const { data, spot } = lastPnLResponse;
+
+    document.getElementById('max-profit').innerText = formatMoneyMetric(data.details.max_profit);
+    document.getElementById('max-loss').innerText = formatMoneyMetric(data.details.max_loss);
+    const rr = data.details.risk_reward;
+    document.getElementById('rr-header').innerText = typeof rr === 'number' ? rr.toFixed(2) : rr;
+
+    const bes = data.chart.breakevens || [];
+    if (bes.length === 0) {
+        document.getElementById('breakeven-label').innerText = "None";
+    } else {
+        document.getElementById('breakeven-label').innerText = bes.map(b => "$" + b.toFixed(2)).join(", ");
+    }
+
+    const split = buildSplitFillSeries(data.chart.underlying, data.chart.total);
+    const legPalette = ['#3b82f6', '#64748b', '#0d9488', '#8b5cf6'];
+    const traces = [
+        {
+            x: split.xs,
+            y: split.pos,
+            type: 'scatter',
+            mode: 'none',
+            fill: 'tozeroy',
+            fillcolor: 'rgba(16, 185, 129, 0.11)',
+            hoverinfo: 'skip',
+            showlegend: false
+        },
+        {
+            x: split.xs,
+            y: split.neg,
+            type: 'scatter',
+            mode: 'none',
+            fill: 'tozeroy',
+            fillcolor: 'rgba(239, 68, 68, 0.09)',
+            hoverinfo: 'skip',
+            showlegend: false
+        }
+    ];
+
+    if (showIndividualLegs && Array.isArray(data.chart.leg_series)) {
+        data.chart.leg_series.forEach((series, idx) => {
+            traces.push({
+                x: data.chart.underlying,
+                y: series.values,
+                type: 'scatter',
+                mode: 'lines',
+                name: series.label,
+                line: { color: legPalette[idx % legPalette.length], width: 1.5, dash: 'dash' },
+                hovertemplate: `${series.label}: $%{y:.2f}<extra></extra>`
+            });
+        });
+    }
+
+    traces.push({
         x: data.chart.underlying,
         y: data.chart.total,
         type: 'scatter',
         mode: 'lines',
-        name: 'Total Net PnL',
-        line: { color: 'rgb(31, 78, 120)', width: 3 }, 
-        fill: 'tozeroy',
-        fillcolor: 'rgba(31, 78, 120, 0.1)'
-    };
+        name: 'Total P&L',
+        line: { color: '#002278', width: 2.4 },
+        hovertemplate: 'Total P&L: $%{y:.2f}<extra></extra>'
+    });
+
+    if (bes.length > 0) {
+        traces.push({
+            x: bes,
+            y: bes.map(() => 0),
+            type: 'scatter',
+            mode: 'markers',
+            name: 'Breakeven',
+            marker: { size: 8, symbol: 'circle', color: '#f5f5f5', line: { color: '#002278', width: 2 } },
+            hovertemplate: 'Breakeven: $%{x:.2f}<extra></extra>'
+        });
+    }
     
+    const defaultX = data.chart.view_x_range || [
+        Math.min(...data.chart.underlying),
+        Math.max(...data.chart.underlying)
+    ];
+    const yCandidates = [data.chart.total];
+    if (showIndividualLegs && Array.isArray(data.chart.leg_series)) {
+        data.chart.leg_series.forEach(s => yCandidates.push(s.values));
+    }
+    const defaultY = computeBoundedRange(data.chart.underlying, yCandidates, defaultX, true);
+    pnlDefaultRanges = { x: defaultX.slice(), y: defaultY.slice() };
+
+    const chartEl = document.getElementById('pnlChart');
+    let xRange = defaultX.slice();
+    let yRange = defaultY.slice();
+    if (preserveZoom && chartEl && chartEl._fullLayout) {
+        xRange = chartEl._fullLayout.xaxis.range.slice();
+        yRange = chartEl._fullLayout.yaxis.range.slice();
+    }
+
+    const fontStack = "Roboto, Assistant, -apple-system, BlinkMacSystemFont, sans-serif";
     const layout = {
-        title: { text: 'Payoff Profile at Expiration', font: { size: 16, color: '#111', family: 'Montserrat, sans-serif' } },
-        xaxis: { title: 'Underlying Price', gridcolor: 'rgb(192, 192, 192)', zeroline: false }, 
-        yaxis: { title: 'Net Profit / Loss ($)', gridcolor: 'rgb(192, 192, 192)', zeroline: true, zerolinecolor: 'rgb(117, 113, 113)', zerolinewidth: 2 }, 
-        plot_bgcolor: 'white', paper_bgcolor: 'white',
-        font: { color: '#111', family: 'Montserrat, sans-serif' },
-        margin: { t: 50, b: 50, l: 60, r: 30 }, hovermode: 'x unified',
-        shapes: [{ type: 'line', x0: spot, x1: spot, y0: 0, y1: 1, yref: 'paper', line: { color: 'rgb(117, 113, 113)', dash: 'dash', width: 2 } }] 
+        dragmode: 'pan',
+        showlegend: false,
+        plot_bgcolor: 'rgba(0,0,0,0)',
+        paper_bgcolor: 'rgba(0,0,0,0)',
+        font: { color: '#64748b', family: fontStack, size: 11.5 },
+        margin: { t: 10, b: 44, l: 62, r: 18 },
+        hovermode: 'x unified',
+        hoverlabel: {
+            bgcolor: 'rgba(255, 255, 255, 0.96)',
+            bordercolor: '#cbd5e1',
+            font: { family: fontStack, size: 12, color: '#1e293b' }
+        },
+        xaxis: {
+            title: { text: 'Underlying Price', font: { size: 11.5, color: '#64748b' }, standoff: 10 },
+            range: xRange,
+            gridcolor: 'rgba(15, 23, 42, 0.06)',
+            zeroline: false,
+            tickfont: { size: 11, color: '#64748b' },
+            showspikes: true,
+            spikemode: 'across',
+            spikesnap: 'cursor',
+            spikecolor: 'rgba(100, 116, 139, 0.35)',
+            spikethickness: 1,
+            spikedash: 'dot'
+        },
+        yaxis: {
+            title: { text: 'Net Profit / Loss ($)', font: { size: 11.5, color: '#64748b' }, standoff: 10 },
+            range: yRange,
+            gridcolor: 'rgba(15, 23, 42, 0.06)',
+            zeroline: true,
+            zerolinecolor: 'rgba(15, 23, 42, 0.22)',
+            zerolinewidth: 1,
+            tickfont: { size: 11, color: '#64748b' }
+        },
+        shapes: [{
+            type: 'line', x0: spot, x1: spot, y0: 0, y1: 1, yref: 'paper',
+            line: { color: 'rgba(100, 116, 139, 0.55)', dash: 'dash', width: 1.2 }
+        }]
     };
 
-    Plotly.newPlot('pnlChart', [traceTotal], layout, {responsive: true});
+    const config = {
+        responsive: true,
+        displayModeBar: false,
+        scrollZoom: true,
+        doubleClick: false
+    };
+
+    Plotly.react(chartEl, traces, layout, config);
+    if (!chartEl._dblClickBound) {
+        chartEl.on('plotly_doubleclick', resetPnLChart);
+        chartEl._dblClickBound = true;
+    }
 }
 
 addEmptyLeg();
+checkSessionStrategy();
 </script>
 {% endblock %}
