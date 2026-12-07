@@ -1,5 +1,6 @@
 {% extends 'base.html' %}
 {% block content %}
+<div id="calculationError" role="alert" style="display: none; color: #b91c1c; margin-bottom: 16px;"></div>
 
 <!-- Top Stats Bar -->
 <div class="card" style="margin-bottom: 30px; padding: 25px 36px;">
@@ -101,6 +102,7 @@
 <script>
 let activeLegs = [];
 let debounceTimer;
+let calculationVersion = 0;
 let currentChartData = null;
 let currentLegData = [];
 let greeksDefaultRanges = null;
@@ -168,6 +170,9 @@ function loadSessionStrategy() {
     document.getElementById('computedQuoteHeader').innerText = quoteInputMode === 'iv' ? 'Price' : 'IV %';
 
     activeLegs = cachedSessionStrategy.legs.map(l => ({
+        asset_class: l.asset_class,
+        q: l.q,
+        foreign_risk_free_rate: l.foreign_risk_free_rate,
         position: l.position,
         option_type: l.option_type,
         K: l.K,
@@ -297,10 +302,17 @@ function updateLegMetricsCells() {
 }
 
 function renderLegsInputs() {
+    calculationVersion++;
     const container = document.getElementById('activeLegsContainer');
     if (activeLegs.length === 0) {
         container.innerHTML = '<div style="text-align: center; font-size: 12px; color: var(--text-muted); padding: 30px 0;">No positions added. Click + Add Leg to build a strategy.</div>';
-        currentChartData = null; drawChart(); return;
+        currentChartData = null;
+        currentLegData = [];
+        document.getElementById('calculationError').style.display = 'none';
+        for (const metric of ['cost', 'delta', 'gamma', 'theta', 'vega', 'rho']) {
+            document.getElementById(`agg_${metric}`).innerText = '0.00';
+        }
+        drawChart(); return;
     }
 
     let html = '';
@@ -335,6 +347,7 @@ function renderLegsInputs() {
 }
 
 function triggerCalc(preserveZoom = false, rebuildRows = true) {
+    calculationVersion++;
     pendingPreserveZoom = preserveZoom;
     if (rebuildRows) renderLegsInputs();
     clearTimeout(debounceTimer);
@@ -342,6 +355,7 @@ function triggerCalc(preserveZoom = false, rebuildRows = true) {
 }
 
 async function fetchGreeks() {
+    const version = calculationVersion;
     if (activeLegs.length === 0) return;
     const preserveZoom = pendingPreserveZoom;
     pendingPreserveZoom = false;
@@ -357,38 +371,48 @@ async function fetchGreeks() {
             quoteInputMode === 'iv'
                 ? {
                     ...l,
-                    asset_class: 'equity',
+                    asset_class: l.asset_class || 'equity',
                     r: rateDecimal,
-                    q: 0,
+                    q: l.q || 0,
                     actual_price: 0,
                     volatility_method: 'manual',
                     volatility: (parseFloat(l.iv_pct) || 20.0) / 100.0
                 }
                 : {
                     ...l,
-                    asset_class: 'equity',
+                    asset_class: l.asset_class || 'equity',
                     r: rateDecimal,
-                    q: 0,
+                    q: l.q || 0,
                     volatility_method: 'implied'
                 }
         ))
     };
 
-    const response = await fetch('/api/greeks', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
-    const data = await response.json();
+    try {
+        const response = await fetch('/api/greeks', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
+        const data = await response.json();
+        if (version !== calculationVersion) return;
+        if (!response.ok) throw new Error(data.error || 'Unable to calculate this strategy.');
+        document.getElementById('calculationError').style.display = 'none';
 
-    currentChartData = data.chart;
-    currentLegData = data.legs;
+        currentChartData = data.chart;
+        currentLegData = data.legs;
 
-    document.getElementById('agg_cost').innerText = "$" + data.aggregates.cost.toFixed(2);
-    document.getElementById('agg_delta').innerText = data.aggregates.delta.toFixed(3);
-    document.getElementById('agg_gamma').innerText = data.aggregates.gamma.toFixed(3);
-    document.getElementById('agg_theta').innerText = data.aggregates.theta.toFixed(3);
-    document.getElementById('agg_vega').innerText = data.aggregates.vega.toFixed(3);
-    document.getElementById('agg_rho').innerText = data.aggregates.rho.toFixed(3);
+        document.getElementById('agg_cost').innerText = "$" + data.aggregates.cost.toFixed(2);
+        document.getElementById('agg_delta').innerText = data.aggregates.delta.toFixed(3);
+        document.getElementById('agg_gamma').innerText = data.aggregates.gamma.toFixed(3);
+        document.getElementById('agg_theta').innerText = data.aggregates.theta.toFixed(3);
+        document.getElementById('agg_vega').innerText = data.aggregates.vega.toFixed(3);
+        document.getElementById('agg_rho').innerText = data.aggregates.rho.toFixed(3);
 
-    updateLegMetricsCells();
-    drawChart(preserveZoom, false);
+        updateLegMetricsCells();
+        drawChart(preserveZoom, false);
+    } catch (error) {
+        if (version !== calculationVersion) return;
+        const message = document.getElementById('calculationError');
+        message.innerText = error.message || 'Unable to calculate this strategy.';
+        message.style.display = 'block';
+    }
 }
 
 function drawChart(preserveXY = false, greekSwitched = true) {

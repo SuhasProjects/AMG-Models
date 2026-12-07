@@ -8,6 +8,8 @@ import re
 import copy
 import uuid
 import tempfile
+from functools import wraps
+from session_store import FileSessionInterface
 
 from monte_carlo.monte_carlo import load_price_data, calculate_returns
 from reports.excel_report import (
@@ -25,7 +27,8 @@ from strategy.strategy import (
     price_leg,
     price_strategy,
     aggregate_legs,
-    calculate_time_to_maturity
+    calculate_time_to_maturity,
+    validate_leg,
 )
 
 app = Flask(__name__)
@@ -48,7 +51,12 @@ def _disable_stale_static_cache(response):
         response.headers["Cache-Control"] = "no-cache, must-revalidate"
     return response
 TEMPLATE_PATH = BASE_DIR / "templates" / "AMG_Excel.xlsx"
-SESSION_STORAGE_ROOT = Path(tempfile.gettempdir()) / "amg_options_sessions"
+SESSION_STORAGE_ROOT = Path(os.environ.get(
+    "SESSION_STORAGE_ROOT", str(Path(tempfile.gettempdir()) / "amg_options_sessions")
+))
+app.config["SESSION_STORAGE_ROOT"] = SESSION_STORAGE_ROOT
+app.session_interface = FileSessionInterface()
+app.teardown_request(app.session_interface.release_session)
 
 
 def _get_user_session_dir():
@@ -58,7 +66,7 @@ def _get_user_session_dir():
         sid = uuid.uuid4().hex
         session["sid"] = sid
         session.modified = True
-    user_dir = SESSION_STORAGE_ROOT / sid
+    user_dir = Path(app.config["SESSION_STORAGE_ROOT"]) / sid
     user_dir.mkdir(parents=True, exist_ok=True)
     return user_dir
 
@@ -97,6 +105,8 @@ def _build_download_filename(ticker="", strategy_name=""):
 
 @app.route("/download-report")
 def download_report():
+    if not session.get("report_ready"):
+        return "Generate a report for the current strategy first.", 404
     user_report_path = _get_user_session_dir() / "AMG_Options_Report.xlsx"
     legs = session.get("legs", [])
     totals = session.get("totals", None)
@@ -182,7 +192,7 @@ def _parse_historical_or_manual_spot(historical_text, manual_spot_str):
 
     if manual_spot_str is not None and str(manual_spot_str).strip() != "":
         S = float(str(manual_spot_str).replace(",", "").replace("$", "").strip())
-        if S <= 0:
+        if not np.isfinite(S) or S <= 0:
             raise ValueError("Manual Spot Price must be greater than 0.")
         return S, None, None
 
@@ -277,6 +287,25 @@ def _price_strategy_analytical_only(legs, spot_override=None):
     return {"legs": priced_legs, "totals": totals, "garch_volatility": None}
 
 
+def _calculate_strategy(legs, historical_text, manual_spot):
+    """Calculate from current inputs without mutating saved legs on failure."""
+    spot_fallback = manual_spot or str(legs[0].get("S", ""))
+    spot, cleaned, historical = _parse_historical_or_manual_spot(
+        historical_text, spot_fallback
+    )
+    if historical is None:
+        result = _price_strategy_analytical_only(legs, spot_override=spot)
+    else:
+        working_legs = copy.deepcopy(legs)
+        for leg in working_legs:
+            leg["S"] = spot
+        result = price_strategy(
+            historical_data=historical, legs=working_legs,
+            n_paths=10000, trading_days=252, seed=42,
+        )
+    return result, spot, cleaned
+
+
 def _build_priced_leg_from_form():
     """Parse, validate, and price a single option leg from request.form."""
     historical_text = (request.form.get("historical_data") or "").strip()
@@ -294,10 +323,12 @@ def _build_priced_leg_from_form():
 
     contracts = int(request.form.get("contracts", "1"))
     multiplier = float(request.form.get("multiplier", "100"))
+    if contracts <= 0 or not np.isfinite(multiplier) or multiplier <= 0:
+        raise ValueError("Contracts and contract size must both be greater than 0.")
     quantity = contracts * multiplier
 
     actual_price = float(request.form.get("actual_price", "0"))
-    if actual_price < 0:
+    if not np.isfinite(actual_price) or actual_price < 0:
         raise ValueError("Bloomberg option price cannot be negative.")
 
     rf = None
@@ -368,6 +399,22 @@ def home():
     if request.method == "POST":
         action = request.form.get("action")
 
+        if action == "done" and "asset_class" in request.form:
+            form_values = _extract_form_values(request.form)
+            session["last_form_values"] = form_values
+
+        market_changed = (
+            "historical_data" in request.form
+            and request.form["historical_data"] != historical_data_text
+        ) or (
+            "manual_spot" in request.form
+            and request.form["manual_spot"].strip() != manual_spot
+        )
+        if market_changed or action in ("done", "generate"):
+            totals = None
+            session["totals"] = None
+            session["report_ready"] = False
+
         if "historical_data" in request.form:
             submitted_hist = request.form.get("historical_data", "")
             if action != "clear":
@@ -395,6 +442,11 @@ def home():
                 session["ticker"] = ""
                 session["sector"] = ""
                 session["strategy_name"] = ""
+                session.pop("spot_price", None)
+                form_values = DEFAULT_FORM_VALUES.copy()
+                session["last_form_values"] = form_values
+                historical_data_text = ""
+                _save_session_historical_text("")
                 user_report = _get_user_session_dir() / "AMG_Options_Report.xlsx"
                 if user_report.exists():
                     user_report.unlink()
@@ -478,25 +530,9 @@ def home():
                     historical_data_text = hist_input
                     _save_session_historical_text(historical_data_text)
 
-                if historical_data_text and historical_data_text.strip():
-                    S, cleaned_data, historical_df = _parse_historical_or_manual_spot(
-                        historical_data_text, manual_spot
-                    )
-                    for l in legs:
-                        l["S"] = S
-                    strategy_result = price_strategy(
-                        historical_data=historical_df,
-                        legs=legs,
-                        n_paths=10000,
-                        trading_days=252,
-                        seed=42,
-                    )
-                    spot_val = S
-                else:
-                    spot_fallback = manual_spot if manual_spot else str(legs[0].get("S", ""))
-                    S, cleaned_data, _ = _parse_historical_or_manual_spot("", spot_fallback)
-                    strategy_result = _price_strategy_analytical_only(legs, spot_override=S)
-                    spot_val = S
+                strategy_result, spot_val, cleaned_data = _calculate_strategy(
+                    legs, historical_data_text, manual_spot
+                )
 
                 legs = strategy_result["legs"]
                 totals = strategy_result["totals"]
@@ -516,41 +552,14 @@ def home():
                     historical_data_text = hist_input
                     _save_session_historical_text(historical_data_text)
 
-                # If totals were not calculated yet, compute automatically
-                if totals is None:
-                    if historical_data_text and historical_data_text.strip():
-                        S, cleaned_data, historical_df = _parse_historical_or_manual_spot(
-                            historical_data_text, manual_spot
-                        )
-                        for l in legs:
-                            l["S"] = S
-                        strategy_result = price_strategy(
-                            historical_data=historical_df,
-                            legs=legs,
-                            n_paths=10000,
-                            trading_days=252,
-                            seed=42,
-                        )
-                        spot_price = S
-                    else:
-                        spot_fallback = manual_spot if manual_spot else str(legs[0].get("S", ""))
-                        S, cleaned_data, _ = _parse_historical_or_manual_spot("", spot_fallback)
-                        strategy_result = _price_strategy_analytical_only(legs, spot_override=S)
-                        spot_price = S
-                    legs = strategy_result["legs"]
-                    totals = strategy_result["totals"]
-                    session["legs"] = legs
-                    session["totals"] = totals
-                    session["spot_price"] = float(spot_price)
-                else:
-                    if historical_data_text and historical_data_text.strip():
-                        try:
-                            _, cleaned_data, _ = _parse_historical_or_manual_spot(
-                                historical_data_text, manual_spot
-                            )
-                        except Exception:
-                            cleaned_data = None
-                    spot_price = session.get("spot_price", legs[0]["S"])
+                strategy_result, spot_price, cleaned_data = _calculate_strategy(
+                    legs, historical_data_text, manual_spot
+                )
+                legs = strategy_result["legs"]
+                totals = strategy_result["totals"]
+                session["legs"] = legs
+                session["totals"] = totals
+                session["spot_price"] = float(spot_price)
 
                 strategy_result = {
                     "legs": legs,
@@ -626,7 +635,7 @@ def _safe_float(value, default=0.0):
     try:
         return float(value)
     except ValueError:
-        return default
+        raise ValueError("Pricing inputs must be numeric.") from None
 
 def _parse_sandbox_leg_dict(data, global_spot, global_tte=30):
     """Helper to parse a leg from JSON without requiring historical data."""
@@ -639,24 +648,31 @@ def _parse_sandbox_leg_dict(data, global_spot, global_tte=30):
     
     contracts = int(_safe_float(data.get("contracts"), 1))
     multiplier = _safe_float(data.get("multiplier"), 100.0)
+    if contracts <= 0 or multiplier <= 0:
+        raise ValueError("Contracts and contract size must both be greater than 0.")
     quantity = contracts * multiplier
     
     actual_price = _safe_float(data.get("actual_price"), 0.0)
+    if not np.isfinite(actual_price) or actual_price < 0:
+        raise ValueError("Option price must be a finite, non-negative number.")
     
     T = max(1, _safe_float(global_tte, 30)) / 365.0 
     rf = _safe_float(data.get("foreign_risk_free_rate"), 0.0) if asset_class == "fx" else None
 
     volatility_method = data.get("volatility_method", "manual")
     iv_q = rf if asset_class == "fx" else (r if asset_class == "futures" else q)
+    validate_leg(
+        asset_class=asset_class, S=global_spot, K=K, T=T, r=r, q=q,
+        sigma=0.2, option_type=option_type, position=position,
+        quantity=quantity, rf=rf,
+    )
     
     if volatility_method == "manual":
         sigma = _safe_float(data.get("volatility"), 0.2)
+    elif volatility_method == "implied":
+        sigma = get_implied_volatility(actual_price, global_spot, K, T, r, iv_q, option_type)
     else:
-        try:
-            # If the user is mid-typing, IV might fail to converge, so we use a try/except
-            sigma = get_implied_volatility(actual_price, global_spot, K, T, r, iv_q, option_type)
-        except:
-            sigma = 0.2 
+        raise ValueError("Invalid volatility input method.")
 
     leg = create_leg(
         asset_class=asset_class, S=global_spot, K=K, current_date="2025-01-01", 
@@ -665,7 +681,32 @@ def _parse_sandbox_leg_dict(data, global_spot, global_tte=30):
         rf=rf, actual_price=actual_price
     )
     leg["T"] = T # Override with exact TTE
+    leg["volatility_method"] = volatility_method
     return price_leg(leg)
+
+
+def _sandbox_inputs():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise ValueError("Provide a JSON object with strategy legs.")
+    spot = _safe_float(data.get("spot_price"), 100)
+    tte = _safe_float(data.get("tte_days"), 30)
+    if not np.isfinite(spot) or spot <= 0 or not np.isfinite(tte) or tte <= 0:
+        raise ValueError("Spot price and days to expiry must be positive, finite numbers.")
+    legs = data.get("legs", [])
+    if not isinstance(legs, list) or not legs or not all(isinstance(leg, dict) for leg in legs):
+        raise ValueError("Provide at least one valid option leg.")
+    return spot, tte, legs
+
+
+def _sandbox_errors(view):
+    @wraps(view)
+    def checked(*args, **kwargs):
+        try:
+            return view(*args, **kwargs)
+        except (ValueError, TypeError, OverflowError) as exc:
+            return jsonify({"error": str(exc)}), 400
+    return checked
 
 
 def _build_wide_spot_grid(spot, legs, min_floor=0.0, core_points=120, wing_points=120):
@@ -770,6 +811,9 @@ def api_session_strategy():
             "iv_pct": round(float(l.get("sigma", 0.2)) * 100.0, 2),
             "contracts": int(l.get("contracts", 1)),
             "multiplier": float(l.get("multiplier", 100)),
+            "asset_class": l.get("asset_class", "equity"),
+            "q": float(l.get("q", 0)),
+            "foreign_risk_free_rate": l.get("rf"),
             "volatility_method": l.get("volatility_method", "implied"),
         })
 
@@ -783,11 +827,9 @@ def api_session_strategy():
 
 
 @app.route('/api/pnl', methods=['POST'])
+@_sandbox_errors
 def api_pnl():
-    req = request.json
-    spot = float(req.get("spot_price", 100))
-    tte_days = float(req.get("tte_days", 30))
-    raw_legs = req.get("legs", [])
+    spot, tte_days, raw_legs = _sandbox_inputs()
     
     parsed_legs = [_parse_sandbox_leg_dict(l, spot, tte_days) for l in raw_legs]
     
@@ -815,11 +857,9 @@ def api_pnl():
     return jsonify({"chart": chart_data, "details": details})
 
 @app.route('/api/greeks', methods=['POST'])
+@_sandbox_errors
 def api_greeks():
-    req = request.json
-    spot = float(req.get("spot_price", 100))
-    tte_days = float(req.get("tte_days", 30))
-    raw_legs = req.get("legs", [])
+    spot, tte_days, raw_legs = _sandbox_inputs()
     
     parsed_legs = [_parse_sandbox_leg_dict(l, spot, tte_days) for l in raw_legs]
 
@@ -855,7 +895,7 @@ def api_greeks():
             qty = p_leg.get("quantity", 1)
             sign = 1 if p_leg.get("position") == "long" else -1
             unit_cost = p_leg.get("actual_price", 0)
-            if unit_cost <= 1e-8 or l.get("volatility_method") == "manual":
+            if unit_cost <= 1e-8:
                 unit_cost = p_leg.get("price", 0)
                 l["actual_price"] = unit_cost
             initial_cost += unit_cost * qty * sign

@@ -29,6 +29,15 @@ def validate_leg(
     quantity=1,
     rf=None
 ):
+    values = [S, K, T, r, q, sigma, quantity]
+    if rf is not None:
+        values.append(rf)
+    if not all(np.isfinite(value) for value in values):
+        raise ValueError("Pricing inputs must be finite numbers.")
+
+    if asset_class.lower() not in ("equity", "futures", "fx"):
+        raise ValueError("Unsupported underlying asset class.")
+
     if S <= 0:
         raise ValueError("Underlying price must be greater than 0.")
 

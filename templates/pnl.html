@@ -1,5 +1,6 @@
 {% extends 'base.html' %}
 {% block content %}
+<div id="calculationError" role="alert" style="display: none; color: #b91c1c; margin-bottom: 16px;"></div>
 <style>
     /* Override the default 5fr 4fr layout specifically for the PnL page */
     @media (min-width: 1024px) {
@@ -72,6 +73,7 @@
 <script>
 let activeLegs = [];
 let debounceTimer;
+let calculationVersion = 0;
 let pnlDefaultRanges = null;
 let lastPnLResponse = null;
 let cachedSessionStrategy = null;
@@ -124,6 +126,9 @@ function loadSessionStrategy() {
     if (!cachedSessionStrategy) return;
     document.getElementById('global_spot').value = cachedSessionStrategy.spot_price;
     activeLegs = cachedSessionStrategy.legs.map(l => ({
+        asset_class: l.asset_class,
+        q: l.q,
+        foreign_risk_free_rate: l.foreign_risk_free_rate,
         position: l.position,
         option_type: l.option_type,
         K: l.K,
@@ -203,6 +208,8 @@ function removeLeg(index) {
 }
 
 function renderLegs() {
+    calculationVersion++;
+    document.getElementById('calculationError').style.display = 'none';
     const container = document.getElementById('activeLegsContainer');
     if (activeLegs.length === 0) {
         container.innerHTML = '<div style="text-align: center; font-size: 12px; color: var(--text-muted); padding: 20px 0;">Click "+ Add Leg" to start building a structure.</div>';
@@ -266,11 +273,13 @@ function renderLegs() {
 }
 
 function triggerCalc() {
+    calculationVersion++;
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(calculatePnL, 250);
 }
 
 async function calculatePnL() {
+    const version = calculationVersion;
     if (activeLegs.length === 0) return;
     
     const spotInput = document.getElementById('global_spot').value;
@@ -279,14 +288,24 @@ async function calculatePnL() {
     const payload = {
         spot_price: spot,
         tte_days: 30, 
-        legs: activeLegs.map(l => ({ ...l, asset_class: 'equity', r: 0.05, q: 0, volatility_method: 'manual', volatility: 0.2 }))
+        legs: activeLegs.map(l => ({ ...l, asset_class: l.asset_class || 'equity', r: 0.05, q: l.q || 0, volatility_method: 'manual', volatility: 0.2 }))
     };
 
-    const response = await fetch('/api/pnl', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
-    const data = await response.json();
-    if (!data.chart) return;
-    lastPnLResponse = { data, spot };
-    renderPnLPlot(false);
+    try {
+        const response = await fetch('/api/pnl', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
+        const data = await response.json();
+        if (version !== calculationVersion) return;
+        if (!response.ok) throw new Error(data.error || 'Unable to calculate this strategy.');
+        document.getElementById('calculationError').style.display = 'none';
+        if (!data.chart) return;
+        lastPnLResponse = { data, spot };
+        renderPnLPlot(false);
+    } catch (error) {
+        if (version !== calculationVersion) return;
+        const message = document.getElementById('calculationError');
+        message.innerText = error.message || 'Unable to calculate this strategy.';
+        message.style.display = 'block';
+    }
 }
 
 function redrawCachedPnL() {
